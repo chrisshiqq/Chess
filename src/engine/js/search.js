@@ -166,7 +166,7 @@ const scratchLeafGuardBySlot = new Uint32Array(32);
 const leafCheckpoints = [createLeafCheckpoint(), createLeafCheckpoint()];
 const leafDirtySlots = new Uint32Array(64);
 const leafFrameAtPly = new Uint8Array(leafDirtySlots.length);
-let leafPly = -1; // Active only during the play search loop.
+let leafPly = -1; // Active only during searches using incremental leaf relations.
 const scratchPinRank = new Int8Array(32);
 const scratchPinFile = new Int8Array(32);
 const scratchPinOnlySq = new Int8Array(32);
@@ -2235,7 +2235,9 @@ const advanceTrueStagedMoves = (
 
 // SoA 关系构建。占位目标关系按目标索引，攻击关系用稳定的 piece-state 槽（最多 32）。
 // 跳过空槽以保持初始槽的攻击方顺序。
-const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
+// Share the piece rules, but scan slots in order for a full evaluation and
+// iterate set bits for the sparse incremental rebuild.
+const createLeafContributionBuilder = (fullScan) => (pieceState, sourceMask, snapshot = null) => {
     const squareCodes = pieceState.squareCodes;
     const squareToSlot = pieceState.squareToSlot;
     const slotCodes = pieceState.slotCodes;
@@ -2264,10 +2266,17 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
     let blackMobility = 0;
     let attackedTargetMask = 0;
 
-    while (sourceMask) {
-        const bit = sourceMask & -sourceMask;
-        sourceMask ^= bit;
-        const slot = 31 - Math.clz32(bit);
+    const slotCount = pieceState.slotCount;
+    for (let slot = 0; fullScan ? slot < slotCount : sourceMask !== 0; slot++) {
+        let bit;
+        if (fullScan) {
+            bit = 1 << slot;
+            if ((sourceMask & bit) === 0) continue;
+        } else {
+            bit = sourceMask & -sourceMask;
+            sourceMask ^= bit;
+            slot = 31 - Math.clz32(bit);
+        }
         const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
         const pieceType = pieceCode & 7;
@@ -2572,6 +2581,8 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
 };
 
 const leafDestinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
+const buildFullLeafContributions = createLeafContributionBuilder(true);
+const buildLeafContributions = createLeafContributionBuilder(false);
 
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
@@ -2587,7 +2598,7 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
 const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
     const relationStart = searchProfile ? performance.now() : 0;
     if (leafPly < 0 || leafPly >= leafDirtySlots.length) {
-        buildLeafContributions(pieceState, aliveMask);
+        buildFullLeafContributions(pieceState, aliveMask);
     } else {
         const dirty = leafDirtySlots[leafPly];
         const keep = aliveMask & ~dirty;
@@ -4521,7 +4532,8 @@ const searchBestMove = (
 
   let completedDepth = 0;
 
-  if (!analysisSequences) {
+  // Select once by requested depth, across all iterative-deepening passes.
+  if (maxDepth === 11 || maxDepth === 12) {
     leafPly = 0;
     refreshLeafCheckpoint(rootPieceState, 0);
   }
@@ -4618,18 +4630,21 @@ const searchBestMove = (
   return result;
 };
 
-const getPlayMove = (board, turn, depth = 10, ply = 0, excludedRootMoves = []) => {
+const runRootSearch = (board, turn, depth, ply, excludedRootMoves, rootSearcher, sequences) => {
   try {
-    return searchBestMove(board, turn, depth, ply, excludedRootMoves, searchPlayRootMove, null);
+    return searchBestMove(board, turn, depth, ply, excludedRootMoves, rootSearcher, sequences);
   } finally {
     leafPly = -1;
   }
 };
 
+const getPlayMove = (board, turn, depth = 10, ply = 0, excludedRootMoves = []) =>
+  runRootSearch(board, turn, depth, ply, excludedRootMoves, searchPlayRootMove, null);
+
 const getAnalysisMove = (board, turn, depth = 10, ply = 0, excludedRootMoves = []) => {
   const sequences = new Map();
   const searchRootMove = createAnalysisRootMoveSearcher(sequences, searchContext.exactRootLimit);
-  return searchBestMove(board, turn, depth, ply, excludedRootMoves, searchRootMove, sequences);
+  return runRootSearch(board, turn, depth, ply, excludedRootMoves, searchRootMove, sequences);
 };
 
 const getBestMove = (board, turn, depth, ply, exactRootScores = false, excludedRootMoves) => {
