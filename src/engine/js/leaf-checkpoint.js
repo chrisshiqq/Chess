@@ -6,11 +6,9 @@ export const createLeafCheckpoint = () => ({
     guards: new Uint32Array(32),
     palace: new Uint32Array(32),
     mobility: new Uint8Array(32),
-    targets: new Uint8Array(32),
-    targetCount: 0,
-    mobilityTable: new Uint32Array(128),
-    redPalaceTable: new Uint32Array(128),
-    blackPalaceTable: new Uint32Array(128)
+    attackedTargets: 0,
+    palaceSources: 0,
+    mobilityTable: new Uint32Array(128)
 });
 
 function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
@@ -25,12 +23,12 @@ function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
 // if sq changes occupant, including a capture that leaves the square occupied.
 export function indexLeafCheckpoint(frame, state, destinations, metrics) {
     frame.watches.fill(0);
-    frame.targetCount = 0;
+    frame.palaceSources = 0;
     const alive = state.redAliveMask | state.blackAliveMask;
     for (let slot = 0; slot < state.slotCount; slot++) {
-        if (frame.attacks[slot] || frame.guards[slot]) frame.targets[frame.targetCount++] = slot;
         const bit = 1 << slot;
         if (!(alive & bit)) continue;
+        if (frame.palace[slot]) frame.palaceSources |= bit;
         const sq = state.slotToSquare[slot];
         const code = state.slotCodes[slot];
         const type = code & 7;
@@ -67,8 +65,6 @@ export function indexLeafCheckpoint(frame, state, destinations, metrics) {
             const credit = metrics && (type === 1 || type === 4 || type === 5) ? mobility : 0;
             frame.mobilityTable[index] = frame.mobilityTable[prev] +
                 (code < 8 ? mobility : mobility << 10) + (credit << 20);
-            frame.redPalaceTable[index] = frame.redPalaceTable[prev] | (code < 8 ? frame.palace[slot] : 0);
-            frame.blackPalaceTable[index] = frame.blackPalaceTable[prev] | (code >= 8 ? frame.palace[slot] : 0);
         }
     }
 }

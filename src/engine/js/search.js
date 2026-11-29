@@ -1332,9 +1332,13 @@ const applyPinnedGuardFilterToLeaf = (pieceState) => {
         scratchPinnedGuardTargets[targetCount++] = target;
         relevantGuards |= guards;
     }
-    if (relevantGuards === 0) return;
+    if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
+};
+
+const filterPinnedLeafTargets = (pieceState, relevantGuards, targetCount) => {
     const pinned = collectPinnedGuardSlots(pieceState, relevantGuards);
     if (pinned === 0) return;
+    const guardBySlot = scratchLeafGuardBySlot;
     const slotToSquare = pieceState.slotToSquare;
     for (let i = 0; i < targetCount; i++) {
         const target = scratchPinnedGuardTargets[i];
@@ -2907,6 +2911,7 @@ const leafDestinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, A
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
     buildLeafContributions(state, state.redAliveMask | state.blackAliveMask, frame);
+    frame.attackedTargets = scratchLeafAttackedTargetMask;
     frame.attacks.set(scratchLeafAttackBySlot);
     frame.guards.set(scratchLeafGuardBySlot); // Pins depend on the final child position.
     indexLeafCheckpoint(frame, state, leafDestinations, collectSearchMetrics);
@@ -2923,27 +2928,46 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
     buildLeafContributions(pieceState, aliveMask & dirty);
     let targets = scratchLeafAttackedTargetMask;
-    for (let i = 0; i < frame.targetCount; i++) {
-        const slot = frame.targets[i];
+    let candidates = frame.attackedTargets;
+    while (candidates) {
+        const bit = candidates & -candidates;
+        candidates ^= bit;
+        const slot = 31 - Math.clz32(bit);
         const retained = frame.attacks[slot] & keep;
+        if (!retained) continue;
         scratchLeafAttackBySlot[slot] |= retained;
-        scratchLeafGuardBySlot[slot] |= frame.guards[slot] & keep;
-        if (retained) targets |= 1 << slot;
+        targets |= bit;
     }
     scratchLeafAttackedTargetMask = targets >>> 0;
-    let bits = keep, mobility = 0, red = 0, black = 0;
+
+    // Include checkpoint guards even for targets newly attacked by a dirty piece.
+    let relevantGuards = 0, targetCount = 0;
+    while (targets) {
+        const bit = targets & -targets;
+        targets ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        const guards = scratchLeafGuardBySlot[slot] | (frame.guards[slot] & keep);
+        if (!guards) continue;
+        scratchLeafGuardBySlot[slot] = guards;
+        scratchPinnedGuardTargets[targetCount++] = slot;
+        relevantGuards |= guards;
+    }
+    if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
+
+    let bits = keep, mobility = 0;
     for (let base = 0; bits; base += 16, bits >>>= 4) {
-        const index = base + (bits & 15);
-        mobility += frame.mobilityTable[index];
-        red |= frame.redPalaceTable[index];
-        black |= frame.blackPalaceTable[index];
+        mobility += frame.mobilityTable[base + (bits & 15)];
     }
     scratchLeafTotals[2] += mobility & 1023;
     scratchLeafTotals[5] += (mobility >>> 10) & 1023;
-    scratchLeafPalaceAttack[0] |= red;
-    scratchLeafPalaceAttack[1] |= black;
+    let palaceSources = keep & frame.palaceSources;
+    while (palaceSources) {
+        const bit = palaceSources & -palaceSources;
+        palaceSources ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        scratchLeafPalaceAttack[pieceState.slotCodes[slot] >>> 3] |= frame.palace[slot];
+    }
     if (collectSearchMetrics) perfStats.palaceMobilityAddsSaved += mobility >>> 20;
-    applyPinnedGuardFilterToLeaf(pieceState);
     if (searchProfile) perfStats.leafRelationsMs += performance.now() - relationStart;
     leafRelationScratchFresh = true;
 };
@@ -4871,7 +4895,7 @@ const searchBestMove = (
   let completedDepth = 0;
 
   // Select once by requested depth, across all iterative-deepening passes.
-  if (maxDepth === 11 || maxDepth === 12) {
+  if (maxDepth > 10) {
     leafPly = 0;
     refreshLeafCheckpoint(rootPieceState, 0);
     makeTreeMove = makeIncrementalTreeMove;
