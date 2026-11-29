@@ -13,6 +13,14 @@ export const createLeafCheckpoint = () => ({
     blackPalaceTable: new Uint32Array(128)
 });
 
+function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
+    for (let i = 0; i < distance; i++) {
+        square += step;
+        watches[square] |= bit;
+        if (squareCodes[square] && --blockers === 0) break;
+    }
+}
+
 // watches[sq] lists every checkpoint piece whose contribution could change
 // if sq changes occupant, including a capture that leaves the square occupied.
 export function indexLeafCheckpoint(frame, state, destinations, metrics) {
@@ -29,8 +37,13 @@ export function indexLeafCheckpoint(frame, state, destinations, metrics) {
         frame.watches[sq] |= bit;
         if (type === 2 || type === 6) {
             const row = SQ_ROW[sq], col = SQ_COL[sq];
-            for (let r = 0; r < ROWS; r++) frame.watches[r * COLS + col] |= bit;
-            for (let c = 0; c < COLS; c++) frame.watches[row * COLS + c] |= bit;
+            // Cannon palace control includes empty squares beyond the second
+            // occupied square, up to the third (see the line occupancy tables).
+            const blockers = type === 2 ? 1 : 3;
+            watchRay(frame.watches, state.squareCodes, bit, sq, -COLS, row, blockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, COLS, ROWS - 1 - row, blockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, -1, col, blockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, 1, COLS - 1 - col, blockers);
         } else {
             const moves = type === 3 ? destinations[type][sq] : destinations[type][code < 8 ? 0 : 1][sq];
             for (let i = 0; i < moves.length; i++) {
