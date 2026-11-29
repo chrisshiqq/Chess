@@ -4895,7 +4895,7 @@ const searchBestMove = (
   let completedDepth = 0;
 
   // Select once by requested depth, across all iterative-deepening passes.
-  if (maxDepth > 9) {
+  if (maxDepth > 10) {
     leafPly = 0;
     refreshLeafCheckpoint(rootPieceState, 0);
     makeTreeMove = makeIncrementalTreeMove;
