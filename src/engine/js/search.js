@@ -4894,15 +4894,16 @@ const searchBestMove = (
 
   let completedDepth = 0;
 
-  // Select once by requested depth, across all iterative-deepening passes.
-  if (maxDepth > 10) {
-    leafPly = 0;
-    refreshLeafCheckpoint(rootPieceState, 0);
-    makeTreeMove = makeIncrementalTreeMove;
-    unmakeTreeMove = unmakeIncrementalTreeMove;
-    searchLeafRelations = calculateIncrementalLeafRelations;
-  }
+  // At d10 the expensive exact-root analysis is confined to the final pass.
+  const incrementalStartDepth = maxDepth > 10 ? 1 : (analysisSequences ? 10 : 0);
   for (let currentDepth = 1; currentDepth <= maxDepth; currentDepth++) {
+    if (currentDepth === incrementalStartDepth) {
+      leafPly = 0;
+      refreshLeafCheckpoint(rootPieceState, 0);
+      makeTreeMove = makeIncrementalTreeMove;
+      unmakeTreeMove = unmakeIncrementalTreeMove;
+      searchLeafRelations = calculateIncrementalLeafRelations;
+    }
     // 浅层最佳着 + TT 着排到最前，供本层 PVS 第一着全窗使用
     const ttBase = transpositionTable.retrieve(rootTTKey);
     const ttMove = ttBase >= 0 ? (ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT) || null : null;
