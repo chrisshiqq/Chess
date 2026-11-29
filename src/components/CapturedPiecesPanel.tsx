@@ -5,6 +5,8 @@ import { PieceMaterial } from '../ui/types';
 import { ChessPiece, PieceMaterialDefs } from './ChessPiece';
 
 interface SidePanelProps {
+    controls?: React.ReactNode;
+    piecesRef?: React.RefObject<HTMLDivElement | null>;
     pieces: PieceType[];
     color: Color; // The color of the pieces being displayed
     playerColor: Color; // The player's color, used for determining piece orientation
@@ -22,7 +24,7 @@ const sortPieces = (pieces: PieceType[]) => {
     return [...pieces].sort((a, b) => TYPE_ORDER.indexOf(a) - TYPE_ORDER.indexOf(b));
 };
 
-const SidePanelInner: React.FC<SidePanelProps> = ({ pieces, color, playerColor, isSetupMode = false, material = 'stone', onDragStart, onDrop, recentlyCaptured }) => {
+const SidePanelInner: React.FC<SidePanelProps> = ({ controls, piecesRef, pieces, color, playerColor, isSetupMode = false, material = 'stone', onDragStart, onDrop, recentlyCaptured }) => {
     const sortedPieces = useMemo(() => sortPieces(pieces), [pieces]);
     const materialIdBase = `captured-${useId().replace(/:/g, '')}`;
 
@@ -58,7 +60,8 @@ const SidePanelInner: React.FC<SidePanelProps> = ({ pieces, color, playerColor, 
                 <svg width="0" height="0" className="absolute" aria-hidden="true">
                     <PieceMaterialDefs idPrefix={materialIdBase} />
                 </svg>
-                <div className={`grid gap-0 w-full justify-items-center items-center ${isSetupMode ? `${setupHeightClass} grid-cols-8 grid-rows-2 lg:grid-cols-4 lg:grid-rows-4 p-0` : `${capturedHeightClass} grid-cols-8`}`}>
+                {controls && <div className="captured-actions absolute inset-0 grid grid-cols-3">{controls}</div>}
+                <div ref={piecesRef} className={`grid gap-0 w-full justify-items-center items-center ${isSetupMode ? `${setupHeightClass} grid-cols-8 grid-rows-2 lg:grid-cols-4 lg:grid-rows-4 p-0` : `grid-cols-8 ${controls ? 'absolute inset-0 z-10 pointer-events-none' : capturedHeightClass}`}`}>
                 {sortedPieces.map((type, idx) => {
                     // 检查当前棋子是否是最近被吃的棋子，并且是同类型中最后一个出现的（即最新被吃的）
                     const isRecentlyCaptured = !!(!isSetupMode && recentlyCaptured &&
@@ -117,6 +120,8 @@ const samePieces = (left: PieceType[], right: PieceType[]) =>
     left.length === right.length && left.every((piece, index) => piece === right[index]);
 
 export const SidePanel = memo(SidePanelInner, (previous, next) =>
+    previous.controls === next.controls &&
+    previous.piecesRef === next.piecesRef &&
     samePieces(previous.pieces, next.pieces) &&
     previous.color === next.color &&
     previous.playerColor === next.playerColor &&

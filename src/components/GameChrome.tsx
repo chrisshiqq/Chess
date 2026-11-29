@@ -82,6 +82,8 @@ type Evaluation = React.ComponentProps<typeof EvaluationPanel>['evaluation'];
 type PanelDragHandler = (event: React.DragEvent, pieceType: PieceType, color: Color) => void;
 
 export const PlayerSidebar = memo(({
+    blackControls,
+    redControls,
     playerColor,
     isSetupMode,
     isReplaying,
@@ -101,6 +103,8 @@ export const PlayerSidebar = memo(({
     onDropRed,
     onDropBlack,
 }: {
+    blackControls: React.ReactNode;
+    redControls: React.ReactNode;
     playerColor: Color;
     isSetupMode: boolean;
     isReplaying: boolean;
@@ -151,8 +155,9 @@ export const PlayerSidebar = memo(({
                     )}
                 </div>
                 {!isSetupMode ? (
-                    <div ref={opponentPanelRef} className="w-full">
-                        <SidePanel color={opponentColor} playerColor={playerColor} pieces={opponentPieces} material={material}
+                    <div className="w-full">
+                        <SidePanel piecesRef={opponentPanelRef} controls={opponentColor === 'black' ? blackControls : redControls}
+                            color={opponentColor} playerColor={playerColor} pieces={opponentPieces} material={material}
                             onDragStart={onDragStart} onDrop={dropFor(opponentColor)} recentlyCaptured={recentlyCaptured} />
                     </div>
                 ) : (
@@ -167,8 +172,9 @@ export const PlayerSidebar = memo(({
             <div className="order-3 w-full flex flex-col gap-2 lg:h-[275px] lg:justify-start">
                 <div className="hidden lg:block"><EvaluationPanel color={playerColor} evaluation={evaluation} /></div>
                 {!isSetupMode ? (
-                    <div ref={ownPanelRef} className="w-full">
-                        <SidePanel color={playerColor} playerColor={playerColor} pieces={ownPieces} material={material}
+                    <div className="w-full">
+                        <SidePanel piecesRef={ownPanelRef} controls={playerColor === 'black' ? blackControls : redControls}
+                            color={playerColor} playerColor={playerColor} pieces={ownPieces} material={material}
                             onDragStart={onDragStart} onDrop={dropFor(playerColor)} recentlyCaptured={recentlyCaptured} />
                     </div>
                 ) : (

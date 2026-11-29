@@ -81,3 +81,15 @@ code {
 .river-nav-button:disabled {
   opacity: 0.3;
 }
+
+.game-action {
+  @apply flex flex-col items-center justify-center gap-1 rounded-lg border px-3 py-4 font-bold shadow-sm transition-[color,background-color,border-color,opacity,transform] hover:opacity-80 active:scale-95;
+}
+
+.captured-actions .game-action {
+  @apply min-w-0 flex-row rounded-none px-1 py-1 active:scale-100;
+}
+
+.captured-actions svg {
+  @apply h-4 w-4 shrink-0;
+}

@@ -393,6 +393,15 @@ const INITIAL_SUPPLY: Record<Color, Record<PieceType, number>> = {
 };
 
 const App: React.FC = () => {
+    const [portrait, setPortrait] = useState(() => window.matchMedia('(orientation: portrait)').matches);
+    useEffect(() => {
+        const query = window.matchMedia('(orientation: portrait)');
+        const update = () => setPortrait(query.matches);
+        query.addEventListener('change', update);
+        update();
+        return () => query.removeEventListener('change', update);
+    }, []);
+
     const [appScreen, setAppScreen] = useState<AppScreen>('lobby');
     const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle');
     const [lobbyStatusMessage, setLobbyStatusMessage] = useState<string | null>(null);
@@ -3952,6 +3961,130 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         }
     };
 
+    const handleGameAnalysis = () => {
+        // 进入Analysis模式，触发分析（分析中禁用，与 Replay 一致）
+        setIsAnalysisMode(true);
+        setAnalysisBestMove(null);
+        setIsThinking(true);
+        const newGameId = gameId + 1;
+        setGameId(newGameId);
+        const currentTurn = turn;
+        const postedAt = Date.now();
+        const postedDebug = {
+            active: true,
+            gameId: newGameId,
+            turn: currentTurn,
+            targetDepth: analysisDepth,
+            completedDepth: -2,
+            currentDepth: 0,
+            rootMoves: 0,
+            phase: 'posted',
+            bestPreview: '',
+            score: null,
+            startedAt: null,
+            lastProgressAt: postedAt,
+            lastEvent: 'SEARCH posted',
+            postedAt,
+            depthTimes: [] as DepthTime[]
+        };
+        aiSearchDebugRef.current = postedDebug;
+        setAiSearchDebug(postedDebug);
+        analysisSearchActiveRef.current = true;
+        if (workerRef.current) {
+            const prevListener = aiSearchListenerRef.current;
+            if (prevListener) {
+                workerRef.current.removeEventListener('message', prevListener);
+                aiSearchListenerRef.current = null;
+            }
+            const handleAnalysisMessage = (e: MessageEvent) => {
+                const { type, payload } = e.data;
+                if (payload?.gameId !== newGameId) return;
+                if (type === 'SEARCH_STARTED' || type === 'SEARCH_PROGRESS') {
+                    const now = Date.now();
+                    const bestPreview = previewMove(payload.bestMove);
+                    scheduleAiSearchProgress(prev => ({
+                        ...prev,
+                        active: true,
+                        gameId: payload.gameId,
+                        turn: payload.turn ?? prev.turn,
+                        targetDepth: payload.maxDepth ?? payload.depth ?? prev.targetDepth,
+                        completedDepth: payload.completedDepth ?? prev.completedDepth,
+                        rootMoves: payload.rootMoves ?? prev.rootMoves,
+                        phase: payload.phase ?? type,
+                        bestPreview: bestPreview || prev.bestPreview,
+                        score: payload.score ?? prev.score,
+                        startedAt: type === 'SEARCH_STARTED' ? now : (prev.startedAt ?? now),
+                        lastProgressAt: now,
+                        lastEvent: type === 'SEARCH_STARTED'
+                            ? `STARTED d=${payload.depth}`
+                            : `${payload.phase} d=${payload.completedDepth}/${payload.maxDepth ?? '?'}`,
+                        depthTimes: payload.phase === 'depth' && (payload.completedDepth | 0) > 0
+                            ? appendDepthTime(prev.depthTimes, payload.completedDepth | 0, payload.elapsedMs ?? 0)
+                            : prev.depthTimes
+                    }));
+                    return;
+                }
+                if (type === 'SEARCH_COMPLETE') {
+                    analysisSearchActiveRef.current = false;
+                    workerRef.current?.removeEventListener('message', handleAnalysisMessage);
+                    if (aiSearchListenerRef.current === handleAnalysisMessage) {
+                        aiSearchListenerRef.current = null;
+                    }
+                    const prevDbg = flushAiSearchProgress();
+                    const bestPreview = previewMove(payload.bestMove) || prevDbg.bestPreview;
+                    const completedDepth = payload.completedDepth ?? prevDbg.completedDepth;
+                    const thinkingTime = payload.thinkingTime ?? 0;
+                    const depthTimes = completedDepth > 0
+                        ? appendDepthTime(prevDbg.depthTimes, completedDepth, thinkingTime)
+                        : prevDbg.depthTimes;
+                    const completedDebug = {
+                        ...prevDbg,
+                        active: false,
+                        phase: 'complete',
+                        completedDepth,
+                        bestPreview,
+                        lastEvent: `COMPLETE ${thinkingTime}ms`,
+                        lastProgressAt: Date.now(),
+                        depthTimes
+                    };
+                    aiSearchDebugRef.current = completedDebug;
+                    setAiSearchDebug(completedDebug);
+                    setLastSearchBench({
+                        thinkingTime,
+                        completedDepth,
+                        targetDepth: prevDbg.targetDepth || analysisDepth,
+                        rootMoves: prevDbg.rootMoves,
+                        bestPreview,
+                        depthTimes
+                    });
+                    const formattedAnalysisMoves = decodeAnalysisMoves(payload.allMovesWithScores);
+                    setAnalysisMoves(formattedAnalysisMoves);
+                    setSelectedAnalysisMove(null);
+                    setIsPreviewing(false);
+                    setOriginalBoardForPreview(null);
+                    setAnalysisBestMove(decodeMove(payload.bestMove) ?? formattedAnalysisMoves[0]?.move ?? null);
+                    setIsThinking(false);
+                }
+            };
+            aiSearchListenerRef.current = handleAnalysisMessage;
+            workerRef.current.addEventListener('message', handleAnalysisMessage);
+            workerRef.current.postMessage({
+                type: 'SEARCH',
+                payload: {
+                    board: encodeBoard(board),
+                    turn: currentTurn,
+                    depth: analysisDepth,
+                    randomness: DIFFICULTIES[difficulty].randomness,
+                    ply: 0,
+                    gameId: newGameId,
+                    openingBookEnabled,
+                    exactRootScores: true,
+                    exactRootLimit: analysisScale
+                }
+            });
+        }
+    };
+
     const showAnalysisRiverNav = selectedAnalysisMove !== null
         && (analysisMoves[selectedAnalysisMove]?.moveSequence.length ?? 0) > 0;
 
@@ -4012,6 +4145,82 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         );
     }
 
+    const showGameControls = activeTab === 'game' && !isReplaying && !isSetupMode;
+    const blackPanelControls = showGameControls && (
+        <>
+            <button
+                onClick={handleRestart}
+                disabled={isThinking || !!onlineInfo}
+                style={getButtonStyle()}
+                className="game-action disabled:opacity-50"
+            >
+                <ArrowPathIcon className="w-4 h-4" />
+                <span className="text-xs">Restart</span>
+            </button>
+            <button
+                onClick={handleGameAnalysis}
+                disabled={(turn === 'red' ? redIsAuto : blackIsAuto) || isThinking || !!gameOver}
+                style={getButtonStyle()}
+                className={`game-action disabled:opacity-50 ${isAnalysisMode ? 'bg-blue-600/30 border-stone-600' : ''}`}
+            >
+                {isAnalysisMode && isThinking ? (
+                    <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
+                ) : (
+                    <BarChartIcon className="w-4 h-4" />
+                )}
+                <span className="text-xs">Analysis</span>
+            </button>
+            <button
+                onClick={() => { void handleUndo(); }}
+                disabled={!!onlineInfo || boardHistory.length < 1 || (!!gameOver && !pendingGameOver) || isThinking}
+                style={getButtonStyle()}
+                className="game-action disabled:opacity-50"
+            >
+                <UndoIcon className="w-6 h-6" />
+                <span className="text-xs">Undo</span>
+            </button>
+        </>
+    );
+    const switchButton = (
+        <button
+            onClick={handleSwitchSide}
+            disabled={!!onlineInfo || !!gameOver || isThinking}
+            style={getButtonStyle()}
+            className="game-action disabled:opacity-50"
+        >
+            <ArrowsLeftRightIcon className="w-6 h-6" />
+            <span className="text-xs">Switch</span>
+        </button>
+    );
+    const redPanelControls = showGameControls && (
+        <>
+            {!portrait && switchButton}
+            <button
+                onClick={() => setRedIsAuto(prev => !prev)}
+                disabled={!!onlineInfo || !!gameOver || isThinking}
+                style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
+                className={`game-action ${
+                    redIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
+                }`}
+            >
+                <LightBulbIcon className="w-6 h-6" />
+                <span className="text-xs text-stone-300">R: {redIsAuto ? "Auto" : "Manual"}</span>
+            </button>
+            {portrait && switchButton}
+            <button
+                onClick={() => setBlackIsAuto(prev => !prev)}
+                disabled={!!onlineInfo || !!gameOver || isThinking}
+                style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
+                className={`game-action ${
+                    blackIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
+                }`}
+            >
+                <LightBulbIcon className="w-6 h-6" />
+                <span className="text-xs text-stone-300">B: {blackIsAuto ? "Auto" : "Manual"}</span>
+            </button>
+        </>
+    );
+
     return (
         <GameClockProvider
             activeColor={turn}
@@ -4042,6 +4251,8 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             <div className="flex flex-col lg:flex-row gap-4 lg:gap-8 items-center max-w-[1040px] w-full">
                 
                 <PlayerSidebar
+                    blackControls={portrait && blackPanelControls}
+                    redControls={portrait && redPanelControls}
                     playerColor={playerColor}
                     isSetupMode={isSetupMode}
                     isReplaying={isReplaying}
@@ -4280,7 +4491,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     )}
                 </div>
                 
-                <div className="order-4 lg:order-3 flex flex-col h-auto lg:h-[550px] w-full lg:w-[300px] bg-stone-800/90 backdrop-blur p-3 pb-5 lg:pb-3 rounded-xl shadow-2xl border border-stone-700 transition-colors duration-300 overflow-y-auto">
+                <div className={`${portrait && showGameControls && !isThinking && !lastSearchBench && !(isAnalysisMode && analysisMoves.length) ? 'hidden' : 'flex'} order-4 lg:order-3 flex-col h-auto lg:h-[550px] w-full lg:w-[300px] bg-stone-800/90 backdrop-blur p-3 pb-5 lg:pb-3 rounded-xl shadow-2xl border border-stone-700 transition-colors duration-300 overflow-y-auto`}>
                 {/* Settings Tab Content */}
                 {activeTab === 'settings' && (
                     <div className="flex flex-col gap-3">
@@ -4654,201 +4865,8 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                             {/* Game Tab Content */}
                             {activeTab === 'game' && (
                                 <div className="grid grid-cols-2 gap-3 mb-auto">
-                                {/* 第1排：Restart, Resign */}
-                                <button 
-                                    onClick={handleRestart} 
-                                    disabled={isThinking || !!onlineInfo} 
-                                    style={getButtonStyle()}
-                                    className="px-3 py-4 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95"
-                                >
-                                    <ArrowPathIcon className="w-4 h-4" />
-                                    <span className="text-xs">Restart</span>
-                                </button>
-                                {/* Analysis button moved into Resign slot */}
-                                <button
-                                    onClick={() => {
-                                        // 进入Analysis模式，触发分析（分析中禁用，与 Replay 一致）
-                                        setIsAnalysisMode(true);
-                                        setAnalysisBestMove(null);
-                                        setIsThinking(true);
-                                        const newGameId = gameId + 1;
-                                        setGameId(newGameId);
-                                        const currentTurn = turn;
-                                        const postedAt = Date.now();
-                                        const postedDebug = {
-                                            active: true,
-                                            gameId: newGameId,
-                                            turn: currentTurn,
-                                            targetDepth: analysisDepth,
-                                            completedDepth: -2,
-                                            currentDepth: 0,
-                                            rootMoves: 0,
-                                            phase: 'posted',
-                                            bestPreview: '',
-                                            score: null,
-                                            startedAt: null,
-                                            lastProgressAt: postedAt,
-                                            lastEvent: 'SEARCH posted',
-                                            postedAt,
-                                            depthTimes: [] as DepthTime[]
-                                        };
-                                        aiSearchDebugRef.current = postedDebug;
-                                        setAiSearchDebug(postedDebug);
-                                        analysisSearchActiveRef.current = true;
-                                        if (workerRef.current) {
-                                            const prevListener = aiSearchListenerRef.current;
-                                            if (prevListener) {
-                                                workerRef.current.removeEventListener('message', prevListener);
-                                                aiSearchListenerRef.current = null;
-                                            }
-                                            const handleAnalysisMessage = (e: MessageEvent) => {
-                                                const { type, payload } = e.data;
-                                                if (payload?.gameId !== newGameId) return;
-                                                if (type === 'SEARCH_STARTED' || type === 'SEARCH_PROGRESS') {
-                                                    const now = Date.now();
-                                                    const bestPreview = previewMove(payload.bestMove);
-                                                    scheduleAiSearchProgress(prev => ({
-                                                        ...prev,
-                                                        active: true,
-                                                        gameId: payload.gameId,
-                                                        turn: payload.turn ?? prev.turn,
-                                                        targetDepth: payload.maxDepth ?? payload.depth ?? prev.targetDepth,
-                                                        completedDepth: payload.completedDepth ?? prev.completedDepth,
-                                                        rootMoves: payload.rootMoves ?? prev.rootMoves,
-                                                        phase: payload.phase ?? type,
-                                                        bestPreview: bestPreview || prev.bestPreview,
-                                                        score: payload.score ?? prev.score,
-                                                        startedAt: type === 'SEARCH_STARTED' ? now : (prev.startedAt ?? now),
-                                                        lastProgressAt: now,
-                                                        lastEvent: type === 'SEARCH_STARTED'
-                                                            ? `STARTED d=${payload.depth}`
-                                                            : `${payload.phase} d=${payload.completedDepth}/${payload.maxDepth ?? '?'}`,
-                                                        depthTimes: payload.phase === 'depth' && (payload.completedDepth | 0) > 0
-                                                            ? appendDepthTime(prev.depthTimes, payload.completedDepth | 0, payload.elapsedMs ?? 0)
-                                                            : prev.depthTimes
-                                                    }));
-                                                    return;
-                                                }
-                                                if (type === 'SEARCH_COMPLETE') {
-                                                    analysisSearchActiveRef.current = false;
-                                                    workerRef.current?.removeEventListener('message', handleAnalysisMessage);
-                                                    if (aiSearchListenerRef.current === handleAnalysisMessage) {
-                                                        aiSearchListenerRef.current = null;
-                                                    }
-                                                    const prevDbg = flushAiSearchProgress();
-                                                    const bestPreview = previewMove(payload.bestMove) || prevDbg.bestPreview;
-                                                    const completedDepth = payload.completedDepth ?? prevDbg.completedDepth;
-                                                    const thinkingTime = payload.thinkingTime ?? 0;
-                                                    const depthTimes = completedDepth > 0
-                                                        ? appendDepthTime(prevDbg.depthTimes, completedDepth, thinkingTime)
-                                                        : prevDbg.depthTimes;
-                                                    const completedDebug = {
-                                                        ...prevDbg,
-                                                        active: false,
-                                                        phase: 'complete',
-                                                        completedDepth,
-                                                        bestPreview,
-                                                        lastEvent: `COMPLETE ${thinkingTime}ms`,
-                                                        lastProgressAt: Date.now(),
-                                                        depthTimes
-                                                    };
-                                                    aiSearchDebugRef.current = completedDebug;
-                                                    setAiSearchDebug(completedDebug);
-                                                    setLastSearchBench({
-                                                        thinkingTime,
-                                                        completedDepth,
-                                                        targetDepth: prevDbg.targetDepth || analysisDepth,
-                                                        rootMoves: prevDbg.rootMoves,
-                                                        bestPreview,
-                                                        depthTimes
-                                                    });
-                                                    const formattedAnalysisMoves = decodeAnalysisMoves(payload.allMovesWithScores);
-                                                    setAnalysisMoves(formattedAnalysisMoves);
-                                                    setSelectedAnalysisMove(null);
-                                                    setIsPreviewing(false);
-                                                    setOriginalBoardForPreview(null);
-                                                    setAnalysisBestMove(decodeMove(payload.bestMove) ?? formattedAnalysisMoves[0]?.move ?? null);
-                                                    setIsThinking(false);
-                                                }
-                                            };
-                                            aiSearchListenerRef.current = handleAnalysisMessage;
-                                            workerRef.current.addEventListener('message', handleAnalysisMessage);
-                                            workerRef.current.postMessage({
-                                                type: 'SEARCH',
-                                                payload: {
-                                                    board: encodeBoard(board),
-                                                    turn: currentTurn,
-                                                    depth: analysisDepth,
-                                                    randomness: DIFFICULTIES[difficulty].randomness,
-                                                    ply: 0,
-                                                    gameId: newGameId,
-                                                    openingBookEnabled,
-                                                    exactRootScores: true,
-                                                    exactRootLimit: analysisScale
-                                                }
-                                            });
-                                        }
-                                    }}
-                                    disabled={(turn === 'red' ? redIsAuto : blackIsAuto) || isThinking || !!gameOver}
-                                    style={getButtonStyle()}
-                                    className={`px-3 py-4 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 ${isAnalysisMode ? 'bg-blue-600/30 border-stone-600' : ''}`}
-                                >
-                                    {isAnalysisMode && isThinking ? (
-                                        <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
-                                    ) : (
-                                        <BarChartIcon className="w-4 h-4" />
-                                    )}
-                                    <span className="text-xs">Analysis</span>
-                                </button>
-                                
-                                {/* 第2排：Undo, Switch */}
-                                <button 
-                                    onClick={() => { void handleUndo(); }} 
-                                    disabled={!!onlineInfo || boardHistory.length < 1 || (!!gameOver && !pendingGameOver) || isThinking} 
-                                    style={getButtonStyle()}
-                                    className="px-3 py-4 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95"
-                                >
-                                    <UndoIcon className="w-6 h-6" />
-                                    <span className="text-xs">Undo</span>
-                                </button>
-                                <button 
-                                    onClick={handleSwitchSide} 
-                                    disabled={!!onlineInfo || !!gameOver || isThinking} 
-                                    style={getButtonStyle()}
-                                    className="px-3 py-4 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95"
-                                >
-                                    <ArrowsLeftRightIcon className="w-6 h-6" />
-                                    <span className="text-xs">Switch</span>
-                                </button>
-                                
-                                {/* 第3排：Red Manual/Auto, Black Manual/Auto */}
-                                <button 
-                                    onClick={() => setRedIsAuto(prev => !prev)} 
-                                    disabled={!!onlineInfo || !!gameOver || isThinking} 
-                                    style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
-                                    className={`px-3 py-4 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 ${
-                                        redIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
-                                    }`}
-                                >
-                                    <LightBulbIcon className="w-6 h-6" />
-                                    <span className="text-xs text-stone-300">R: {redIsAuto ? "Auto" : "Manual"}</span>
-                                </button>
-                                <button 
-                                    onClick={() => setBlackIsAuto(prev => !prev)}
-                                    disabled={!!onlineInfo || !!gameOver || isThinking}
-                                    style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
-                                    className={`px-3 py-4 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 ${
-                                        blackIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
-                                    }`}
-                                >
-                                    <LightBulbIcon className="w-6 h-6" />
-                                    <span className="text-xs text-stone-300">B: {blackIsAuto ? "Auto" : "Manual"}</span>
-                                </button>
-                                
-                                {/* Try 按钮已移除 */}
-                                
-                                {/* Analysis button removed from original location (moved to Resign slot) */}
-                                
+                                {!portrait && <>{blackPanelControls}{redPanelControls}</>}
+
                                 {/* 着法序列棋谱控件 - 与Replay模式完全一致 (Analysis模式下显示，或者在Game模式下搜索完成后显示) */}
                                 {isAnalysisMode && analysisMoves.length > 0 && (
                                     <div className="col-span-2 mt-2">
