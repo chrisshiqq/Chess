@@ -2984,13 +2984,16 @@ const makeIncrementalTreeMove = (state, from, to, mover, captured, fr, fc, tr, t
     if (depth === 3 && leafPly < leafDirtySlots.length && leafFrameAtPly[leafPly] === 0) {
         refreshLeafCheckpoint(state, 1);
     }
+    makeSearchMove(state, from, to, mover, captured, fr, fc, tr, tc);
+};
+
+const recordLegalTreeMove = (from, to) => {
     if (++leafPly < leafDirtySlots.length) {
         const frame = leafFrameAtPly[leafPly - 1];
         const watches = leafCheckpoints[frame].watches;
         leafFrameAtPly[leafPly] = frame;
         leafDirtySlots[leafPly] = leafDirtySlots[leafPly - 1] | watches[from] | watches[to];
     }
-    makeSearchMove(state, from, to, mover, captured, fr, fc, tr, tc);
 };
 
 const unmakeIncrementalTreeMove = (state, from, to, slot, capturedSlot, mover, captured, fr, fc, tr, tc) => {
@@ -4255,12 +4258,13 @@ const quiescence = (
                 fromR, fromC, toR, toC
             );
         if (receivesCheck) {
-            unmakeTreeMove(
+            unmakeSearchMove(
                 state, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
                 moverCode, capturedCode, fromR, fromC, toR, toC
             );
             continue;
         }
+        if (leafPly >= 0) recordLegalTreeMove(fromSq, toSq);
         const nextHash = childBoardHash(
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
@@ -4446,12 +4450,13 @@ const alphaBeta = (
                 fromR, fromC, toR, toC
             );
         if (receivesCheck) {
-            unmakeTreeMove(
+            unmakeSearchMove(
                 stagedPieceState, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
                 moverCode, capturedCode, fromR, fromC, toR, toC
             );
             continue;
         }
+        if (leafPly >= 0) recordLegalTreeMove(fromSq, toSq);
         const nextHash = childBoardHash(
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
@@ -4929,6 +4934,7 @@ const searchBestMove = (
         rootPieceState, rootFromSq, rootToSq,
         moverCode, capturedCode, rootFromR, rootFromC, rootToR, rootToC
       );
+      if (leafPly >= 0) recordLegalTreeMove(rootFromSq, rootToSq);
       const rootUndoMoverSlot = scratchSearchUndoMoverSlot;
       const rootUndoCapturedSlot = scratchSearchUndoCapturedSlot;
       const childHash = childBoardHash(
