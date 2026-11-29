@@ -2981,7 +2981,7 @@ const seeMaterialByType = new Int32Array(8);
 // Only tree edges need checkpoint bookkeeping. Temporary legality probes and PV
 // extraction restore the board before any leaf evaluation.
 const makeIncrementalTreeMove = (state, from, to, mover, captured, fr, fc, tr, tc, depth) => {
-    if (depth === 3 && leafPly < leafDirtySlots.length && leafFrameAtPly[leafPly] === 0) {
+    if (depth === 2 && leafPly < leafDirtySlots.length && leafFrameAtPly[leafPly] === 0) {
         refreshLeafCheckpoint(state, 1);
     }
     if (++leafPly < leafDirtySlots.length) {
