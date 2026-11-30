@@ -35,13 +35,15 @@ export function indexLeafCheckpoint(frame, state, destinations, metrics) {
         frame.watches[sq] |= bit;
         if (type === 2 || type === 6) {
             const row = SQ_ROW[sq], col = SQ_COL[sq];
-            // Cannon palace control includes empty squares beyond the second
-            // occupied square, up to the third (see the line occupancy tables).
-            const blockers = type === 2 ? 1 : 3;
-            watchRay(frame.watches, state.squareCodes, bit, sq, -COLS, row, blockers);
-            watchRay(frame.watches, state.squareCodes, bit, sq, COLS, ROWS - 1 - row, blockers);
-            watchRay(frame.watches, state.squareCodes, bit, sq, -1, col, blockers);
-            watchRay(frame.watches, state.squareCodes, bit, sq, 1, COLS - 1 - col, blockers);
+            // Only lines through the enemy palace need a cannon's third blocker.
+            const palaceRank = code < 8 ? row >= 7 : row <= 2;
+            const palaceFile = col >= 3 && col <= 5;
+            const rankBlockers = type === 2 ? 1 : (palaceRank ? 3 : 2);
+            const fileBlockers = type === 2 ? 1 : (palaceFile ? 3 : 2);
+            watchRay(frame.watches, state.squareCodes, bit, sq, -COLS, row, fileBlockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, COLS, ROWS - 1 - row, fileBlockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, -1, col, rankBlockers);
+            watchRay(frame.watches, state.squareCodes, bit, sq, 1, COLS - 1 - col, rankBlockers);
         } else {
             const moves = type === 3 ? destinations[type][sq] : destinations[type][code < 8 ? 0 : 1][sq];
             for (let i = 0; i < moves.length; i++) {

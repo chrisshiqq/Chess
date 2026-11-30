@@ -2927,31 +2927,23 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     const keep = aliveMask & ~dirty;
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
     buildLeafContributions(pieceState, aliveMask & dirty);
-    let targets = scratchLeafAttackedTargetMask;
-    let candidates = frame.attackedTargets;
+    let targets = 0, relevantGuards = 0, targetCount = 0;
+    let candidates = scratchLeafAttackedTargetMask | frame.attackedTargets;
     while (candidates) {
         const bit = candidates & -candidates;
         candidates ^= bit;
         const slot = 31 - Math.clz32(bit);
-        const retained = frame.attacks[slot] & keep;
-        if (!retained) continue;
-        scratchLeafAttackBySlot[slot] |= retained;
+        const attacks = scratchLeafAttackBySlot[slot] | (frame.attacks[slot] & keep);
+        if (!attacks) continue;
+        scratchLeafAttackBySlot[slot] = attacks;
         targets |= bit;
-    }
-    scratchLeafAttackedTargetMask = targets >>> 0;
-
-    // Include checkpoint guards even for targets newly attacked by a dirty piece.
-    let relevantGuards = 0, targetCount = 0;
-    while (targets) {
-        const bit = targets & -targets;
-        targets ^= bit;
-        const slot = 31 - Math.clz32(bit);
         const guards = scratchLeafGuardBySlot[slot] | (frame.guards[slot] & keep);
         if (!guards) continue;
         scratchLeafGuardBySlot[slot] = guards;
         scratchPinnedGuardTargets[targetCount++] = slot;
         relevantGuards |= guards;
     }
+    scratchLeafAttackedTargetMask = targets >>> 0;
     if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
 
     let bits = keep, mobility = 0;
