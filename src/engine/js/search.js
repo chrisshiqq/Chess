@@ -4891,8 +4891,8 @@ const searchBestMove = (
 
   let completedDepth = 0;
 
-  // At d10 the expensive exact-root analysis is confined to the final pass.
-  const incrementalStartDepth = maxDepth > 10 ? 1 : (analysisSequences ? 10 : 0);
+  // Enable incremental relations from the first pass for d10 and deeper searches.
+  const incrementalStartDepth = maxDepth > 9 ? 1 : (analysisSequences ? 10 : 0);
   for (let currentDepth = 1; currentDepth <= maxDepth; currentDepth++) {
     if (currentDepth === incrementalStartDepth) {
       leafPly = 0;
