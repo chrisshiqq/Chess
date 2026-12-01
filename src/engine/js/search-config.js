@@ -6,22 +6,11 @@ export let searchLmrMaxReduction = 2;
 export let searchNmpMinDepth = 3;
 export let searchNmpReduction = 2;
 
-/** @type {(info: Record<string, unknown>) => void} */
-export const noopSearchProgress = () => {};
-
 export const searchContext = {
-    profile: searchProfile,
-    collectMetrics: collectSearchMetrics,
-    lmrMinDepth: searchLmrMinDepth,
-    lmrMinMove: searchLmrMinMove,
-    lmrMaxReduction: searchLmrMaxReduction,
-    nmpMinDepth: searchNmpMinDepth,
-    nmpReduction: searchNmpReduction,
     ttMaxAge: 1,
     ttReuseScope: 'default',
     ttSearchPly: 0,
-    exactRootLimit: 0,
-    reportSearchProgress: noopSearchProgress
+    exactRootLimit: 0
 };
 
 export const configureSearch = ({
@@ -44,13 +33,6 @@ export const configureSearch = ({
     searchLmrMaxReduction = Math.max(1, lmrMaxReduction | 0);
     searchNmpMinDepth = Math.max(2, nmpMinDepth | 0);
     searchNmpReduction = Math.max(1, nmpReduction | 0);
-    searchContext.profile = searchProfile;
-    searchContext.collectMetrics = collectSearchMetrics;
-    searchContext.lmrMinDepth = searchLmrMinDepth;
-    searchContext.lmrMinMove = searchLmrMinMove;
-    searchContext.lmrMaxReduction = searchLmrMaxReduction;
-    searchContext.nmpMinDepth = searchNmpMinDepth;
-    searchContext.nmpReduction = searchNmpReduction;
     searchContext.ttMaxAge = Math.max(1, ttMaxAge | 0);
     searchContext.ttReuseScope = ttReuseScope == null ? null : String(ttReuseScope);
     searchContext.ttSearchPly = Math.max(0, ply | 0);

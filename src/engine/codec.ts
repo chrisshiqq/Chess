@@ -1,5 +1,5 @@
 import type { Board, CompactBoard, Move, Piece } from '../domain/types';
-import type { EncodedMove, WireBoard } from './protocol';
+import type { EncodedMove, SearchBoard } from './core/search-types';
 import {
     cellToSearchCode,
     encodeBoardToSearchCodes,
@@ -7,9 +7,9 @@ import {
     searchCodeToPiece
 } from './js/piece-code.js';
 
-export const encodeBoard = (board: WireBoard): CompactBoard => encodeBoardToSearchCodes(board);
+export const encodeBoard = (board: SearchBoard): CompactBoard => encodeBoardToSearchCodes(board);
 
-export const decodeBoard = (board: WireBoard): Board => {
+export const decodeBoard = (board: SearchBoard): Board => {
   if (!Array.isArray(board) || board.length !== 10 || board.some((row) => !Array.isArray(row) || row.length !== 9)) {
     throw new TypeError('Invalid board shape');
   }
@@ -21,6 +21,9 @@ export const decodeBoard = (board: WireBoard): Board => {
 };
 
 const MOVE_TO_MASK = 0x7f;
+
+export const encodeMove = ({ from, to }: Move): EncodedMove =>
+  ((from.r * 9 + from.c) << 7) | (to.r * 9 + to.c);
 
 const decodeSquare = (sq: number): { r: number; c: number } => ({
   r: (sq / 9) | 0,

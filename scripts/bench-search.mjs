@@ -55,7 +55,7 @@ function makeInitialBoard() {
   return board;
 }
 
-function runSearch(depth, exactRootScores, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction) {
+function runSearch(depth, mode, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerPath, { type: 'module' });
     const started = Date.now();
@@ -69,8 +69,8 @@ function runSearch(depth, exactRootScores, profile, metrics, lmrMinMove, nmpMinD
     worker.postMessage({
       type: 'SEARCH',
       payload: {
-        board: makeInitialBoard(), turn: 'red', depth, randomness: 0, gameId: 1,
-        openingBookEnabled: false, ply: 0, exactRootScores, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction
+        board: makeInitialBoard(), turn: 'red', depth, gameId: 1,
+        openingBookEnabled: false, ply: 0, mode, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction
       }
     });
   });
@@ -301,14 +301,14 @@ const lmrMinMove = Number(process.env.BENCH_LMR_MIN_MOVE ?? 5);
 const nmpMinDepth = Number(process.env.BENCH_NMP_MIN_DEPTH ?? 3);
 const nmpReduction = Number(process.env.BENCH_NMP_REDUCTION ?? 2);
 const jobs = [];
-if (mode === 'play' || mode === 'both') jobs.push({ label: 'play', exact: false });
-if (mode === 'analysis' || mode === 'both') jobs.push({ label: 'analysis', exact: true });
+if (mode === 'play' || mode === 'both') jobs.push('play');
+if (mode === 'analysis' || mode === 'both') jobs.push('analysis');
 if (!jobs.length) throw new Error(`Unknown mode: ${mode}`);
 
 const results = [];
 for (const job of jobs) {
-  console.log(`\n=== Bench depth=${depth} ${job.label} (opening book off) ===`);
-  results.push(printSummary(job.label, await runSearch(depth, job.exact, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction)));
+  console.log(`\n=== Bench depth=${depth} ${job} (opening book off) ===`);
+  results.push(printSummary(job, await runSearch(depth, job, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction)));
 }
 const outPath = join(__dirname, `bench-d${depth}-${profile ? 'profile' : 'latest'}.json`);
 writeFileSync(outPath, JSON.stringify({ depth, mode, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction, results }, null, 2));

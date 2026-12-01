@@ -3,7 +3,7 @@
 // UI 路径：点棋、评估面板、合法着、终局。不进入搜索热路径。
 
 import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
-import { searchProfile } from '../core/search-config.js';
+import { searchProfile } from './search-config.js';
 import {
     ADVISOR_DEST,
     ELEPHANT_DEST,

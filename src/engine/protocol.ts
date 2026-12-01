@@ -1,33 +1,20 @@
-import type { Board, Color, CompactBoard, Move, PieceType, Position } from '../domain/types';
+import type { Color, Move, PieceType, Position } from '../domain/types';
+import type { SearchBoard, SearchMode, SearchOptions, SearchProgress, SearchResult } from './core/search-types';
 
 /** Worker 线上盘面：App 发搜索码 Compact。引擎入口仍可用 cellToSearchCode 读对象盘。 */
-export type WireBoard = Board | CompactBoard;
-export type SearchMode = 'play' | 'analysis';
+export type WireBoard = SearchBoard;
 
-export interface SearchOptions {
-  board: WireBoard;
-  turn: Color;
+export interface SearchRequestPayload extends Omit<SearchOptions, 'mode' | 'excludedRootMoves'> {
   depth: number;
   gameId: number;
   mode?: SearchMode;
-  openingBookEnabled?: boolean;
-  ply?: number;
   /** @deprecated Use mode: 'analysis'. Kept for older clients. */
   exactRootScores?: boolean;
-  exactRootLimit?: number;
   excludedRootMoves?: Move[];
-  profile?: boolean;
-  metrics?: boolean;
-  lmrMinDepth?: number;
-  lmrMinMove?: number;
-  lmrMaxReduction?: number;
-  nmpMinDepth?: number;
-  nmpReduction?: number;
-  ttMaxAge?: number;
 }
 
 export type WorkerRequest =
-  | { type: 'SEARCH'; payload: SearchOptions }
+  | { type: 'SEARCH'; payload: SearchRequestPayload }
   | { type: 'getValidMoves'; payload: { board: WireBoard; pos: Position; requestId: string } }
   | { type: 'getPieceRelations'; payload: { board: WireBoard; pos: Position; requestId: string } }
   | {
@@ -50,37 +37,12 @@ export type WorkerRequest =
   | { type: 'notationToMoves'; payload: { notation: string | string[]; initialBoard?: WireBoard; requestId: string } }
   | { type: 'setValueWeights'; payload: Partial<Record<'material' | 'position' | 'threat' | 'safety' | 'mobility', number>> };
 
-/** 引擎编码着法：((from.r * 9 + from.c) << 7) | (to.r * 9 + to.c) */
-export type EncodedMove = number;
-
-export interface SearchMoveScore {
-  move: EncodedMove;
-  score: number;
-  moveSequence: EncodedMove[];
+export interface SearchCompletePayload extends SearchResult {
+  gameId: number;
 }
 
-export interface SearchCompletePayload {
-  bestMove: EncodedMove | null;
+export interface SearchProgressPayload extends SearchProgress {
   gameId: number;
-  fromBook: boolean;
-  thinkingTime: number;
-  bestMoveSequence: EncodedMove[];
-  bestMoveScore: number;
-  allMovesWithScores: SearchMoveScore[];
-  completedDepth?: number;
-  perf?: unknown;
-}
-
-export interface SearchProgressPayload {
-  gameId: number;
-  phase: 'root-eval' | 'start' | 'depth' | 'book';
-  turn?: Color;
-  maxDepth?: number;
-  completedDepth?: number;
-  rootMoves?: number;
-  bestMove?: EncodedMove | null;
-  score?: number;
-  elapsedMs?: number;
 }
 
 export type WorkerResponse =

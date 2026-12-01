@@ -15,8 +15,8 @@ import {
     searchNmpMinDepth,
     searchNmpReduction,
     searchProfile
-} from '../core/search-config.js';
-import { VALUE_WEIGHTS, setValueWeights } from '../core/evaluation-config.js';
+} from './search-config.js';
+import { VALUE_WEIGHTS } from '../core/evaluation-config.js';
 import { OpeningBook } from './opening-book.js';
 import {
     TranspositionTable,
@@ -31,10 +31,6 @@ import {
 } from './transposition-table.js';
 
 const MOVE_TO_MASK = 0x7f;
-const encodeMove = (from, to) => ((from.r * COLS + from.c) << 7) | (to.r * COLS + to.c);
-
-// Re-export the shared weight configuration for existing engine callers.
-export { VALUE_WEIGHTS, setValueWeights };
 
 // 将军：仅作小额先手加分，禁止按将/帅材料值(10000)计入威胁/SEE
 const CHECK_BONUS = 50;
@@ -3629,13 +3625,6 @@ const snapshotPerfStats = () => {
     };
 };
 
-// 打印统计信息
-const logPerfStats = (currentPlayer) => {
-    const snap = snapshotPerfStats();
-    console.log(`Search stats (${currentPlayer}): ${snap.elapsedMs}ms, nodes=${snap.alphaBetaCalls}, legal=${snap.legalMovesSearched}, leaves=${snap.fastLeafEvalCount}`);
-    console.log(`TT: ${snap.tt.hits}/${snap.tt.misses} (${snap.tt.hitRate}%), stores=${snap.tt.stores}, size=${snap.tt.currentSize}`);
-};
-
 const transpositionTable = new TranspositionTable();
 
 // 叶评估缓存（完整形势分）：定长直接映射，完整 key 校验避免槽位冲突误命中。
@@ -3674,7 +3663,7 @@ for (let depth = 1; depth <= LMR_TABLE_DEPTH_MAX; depth++) {
 // and re-searches can safely reuse the list after the previous call returns.
 const playStagedMoveBuffers = [];
 
-// 搜索启发：杀棋表 + 历史启发（每次 getBestMove 重置）
+// 搜索启发：杀棋表 + 历史启发（每次根搜索重置）
 let killerMoves = [];
 let historyTable = null;
 const HISTORY_TABLE_SIZE = REL_SQUARES << 7;
@@ -4707,15 +4696,10 @@ const searchBestMove = (
   ply,
   excludedRootMoves,
   searchFinalRootMove,
-  analysisSequences
+  analysisSequences,
+  onProgress
 ) => {
-  const excludedRootMoveSet = new Set();
-  for (let i = 0; i < excludedRootMoves.length; i++) {
-    const move = excludedRootMoves[i];
-    if (move && move.from != null && move.to != null) {
-      excludedRootMoveSet.add(encodeMove(move.from, move.to));
-    }
-  }
+  const excludedRootMoveSet = new Set(excludedRootMoves);
 
   const side = colorToSide(turn);
   const gameStage = getGameStage();
@@ -4758,7 +4742,7 @@ const searchBestMove = (
   const useSmallTt = maxDepth <= 10 && !analysisSequences;
   transpositionTable.resize(useSmallTt ? TT_SMALL_SIZE : TT_DEFAULT_SIZE);
   const startTime = Date.now();
-  searchContext.reportSearchProgress({
+  onProgress?.({
     phase: 'root-eval',
     turn,
     maxDepth,
@@ -4842,7 +4826,7 @@ const searchBestMove = (
   }
 
   const emitSearchProgress = (info) => {
-    searchContext.reportSearchProgress({
+    onProgress?.({
       turn,
       maxDepth,
       rootMoves: rootMoves.length,
@@ -4994,29 +4978,21 @@ const searchBestMove = (
   return result;
 };
 
-const runRootSearch = (board, turn, depth, ply, excludedRootMoves, rootSearcher, sequences) => {
+/** @param {import('../core/search-types.ts').SearchOptions} options */
+const runSearch = (options, onProgress) => {
+  const { board, turn, mode, depth = 10, ply, excludedRootMoves } = options;
+  const sequences = mode === 'analysis' ? new Map() : null;
+  const rootSearcher = sequences
+    ? createAnalysisRootMoveSearcher(sequences, searchContext.exactRootLimit)
+    : searchPlayRootMove;
   try {
-    return searchBestMove(board, turn, depth, ply, excludedRootMoves, rootSearcher, sequences);
+    return searchBestMove(board, turn, depth, ply ?? 0, excludedRootMoves, rootSearcher, sequences, onProgress);
   } finally {
     leafPly = -1;
     makeTreeMove = makeSearchMove;
     unmakeTreeMove = unmakeSearchMove;
     searchLeafRelations = calculatePackedSearchLeafRelations;
   }
-};
-
-const getPlayMove = (board, turn, depth = 10, ply = 0, excludedRootMoves = []) =>
-  runRootSearch(board, turn, depth, ply, excludedRootMoves, searchPlayRootMove, null);
-
-const getAnalysisMove = (board, turn, depth = 10, ply = 0, excludedRootMoves = []) => {
-  const sequences = new Map();
-  const searchRootMove = createAnalysisRootMoveSearcher(sequences, searchContext.exactRootLimit);
-  return runRootSearch(board, turn, depth, ply, excludedRootMoves, searchRootMove, sequences);
-};
-
-const getBestMove = (board, turn, depth, ply, exactRootScores = false, excludedRootMoves) => {
-  const search = exactRootScores ? getAnalysisMove : getPlayMove;
-  return search(board, turn, depth, ply, excludedRootMoves);
 };
 
 export {
@@ -5035,16 +5011,13 @@ export {
   collectCheckersFromState,
   collectPinnedGuardSlots,
   colorToSide,
-  getAnalysisMove,
-  getBestMove,
   getGameStage,
-  getPlayMove,
   getValidMovesFromSq,
   isKingInCheckFromState,
-  logPerfStats,
   openingBook,
   perfStats,
   pinnedCanGuardSquare,
+  runSearch,
   runWithPieceState,
   scratchLegalCheckInfo,
   searchMaterialTable,
