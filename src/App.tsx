@@ -594,6 +594,13 @@ const App: React.FC = () => {
     const [analysisDepth, setAnalysisDepth] = useState<number>(10);
     const [analysisScale, setAnalysisScale] = useState<number>(20);
     const [lastSearchBench, setLastSearchBench] = useState<SearchBench | null>(null);
+    const [searchTimeMs, setSearchTimeMs] = useState<number | null>(null);
+
+    useEffect(() => {
+        if (searchTimeMs === null) return;
+        const timeout = window.setTimeout(() => setSearchTimeMs(null), 2000);
+        return () => window.clearTimeout(timeout);
+    }, [searchTimeMs]);
     // 隐藏最优着法
     const [hiddenBestMove, setHiddenBestMove] = useState<Move | null>(null);
     const [analysisBestMove, setAnalysisBestMove] = useState<Move | null>(null);
@@ -1535,6 +1542,7 @@ const App: React.FC = () => {
         const postSearch = (): boolean => {
             const worker = workerRef.current;
             if (!worker) return false;
+            setSearchTimeMs(null);
             worker.postMessage({
                 type: 'SEARCH',
                 payload: {
@@ -1611,6 +1619,7 @@ const App: React.FC = () => {
                         const bestPreview = previewMove(payload.bestMove) || prevDbg.bestPreview;
                         const completedDepth = payload.completedDepth ?? prevDbg.completedDepth;
                         const thinkingTime = payload.thinkingTime ?? 0;
+                        setSearchTimeMs(thinkingTime);
                         const depthTimes = completedDepth > 0
                             ? appendDepthTime(prevDbg.depthTimes, completedDepth, thinkingTime)
                             : prevDbg.depthTimes;
@@ -2538,6 +2547,7 @@ const App: React.FC = () => {
         setIsPreviewing(false);
         setOriginalBoardForPreview(null);
         setLastSearchBench(null);
+        setSearchTimeMs(null);
         setActiveTab('game');
         
         // 重置moveEvaluation为所有0的对象，确保Restart后显示EVALUATION UI
@@ -3257,6 +3267,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
     // 分析当前局面
     const analyzeCurrentPosition = async () => {
         setIsAnalyzing(true);
+        setSearchTimeMs(null);
         setAnalysisMoves([]);
         setAnalysisBestMove(null);
         
@@ -3306,7 +3317,9 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
 
                 const handleWorkerMessage = (e: MessageEvent) => {
                     if (e.data.type === 'SEARCH_COMPLETE') {
+                        if (e.data.payload.gameId !== capturedGameId) return;
                         workerRef.current?.removeEventListener('message', handleWorkerMessage);
+                        setSearchTimeMs(e.data.payload.thinkingTime ?? 0);
                         resolve({
                             bestMove: decodeMove(e.data.payload.bestMove),
                             bestMoveSequence: decodeMoves(e.data.payload.bestMoveSequence),
@@ -3966,6 +3979,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         setIsAnalysisMode(true);
         setAnalysisBestMove(null);
         setIsThinking(true);
+        setSearchTimeMs(null);
         const newGameId = gameId + 1;
         setGameId(newGameId);
         const currentTurn = turn;
@@ -4034,6 +4048,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     const bestPreview = previewMove(payload.bestMove) || prevDbg.bestPreview;
                     const completedDepth = payload.completedDepth ?? prevDbg.completedDepth;
                     const thinkingTime = payload.thinkingTime ?? 0;
+                    setSearchTimeMs(thinkingTime);
                     const depthTimes = completedDepth > 0
                         ? appendDepthTime(prevDbg.depthTimes, completedDepth, thinkingTime)
                         : prevDbg.depthTimes;
@@ -4364,17 +4379,17 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                         </div>
                     )}
 
-                    {isThinking && !isReplaying && (
-                        <div className="absolute z-40 pointer-events-none" style={{
-                            top: '50%',
-                            left: '50%',
-                            transform: 'translate(-50%, -50%)'
-                        }}>
-                            <GearIcon className="text-amber-400 animate-spin" style={{
-                                width: '48px',
-                                height: '48px',
-                                filter: 'drop-shadow(0 0 8px rgba(251, 191, 36, 0.5))'
-                            }} />
+                    {(searchTimeMs !== null || (isThinking && !isReplaying) || isAnalyzing) && (
+                        <div className="absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
+                            {searchTimeMs !== null ? (
+                                <span role="status" className="h-12 w-12 text-amber-400 shadow">
+                                    {formatBenchTime(searchTimeMs)}
+                                </span>
+                            ) : (
+                                <GearIcon className="h-12 w-12 text-amber-400 animate-spin" style={{
+                                    filter: 'drop-shadow(0 0 8px rgba(251, 191, 36, 0.5))'
+                                }} />
+                            )}
                         </div>
                     )}
                     
