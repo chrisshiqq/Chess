@@ -1,10 +1,7 @@
 /// <reference lib="webworker" />
 
-import { decodeSquares, encodeMove, formatMove } from '../engine/codec.ts';
-import type { WireBoard, WorkerRequest, WorkerResponse } from '../engine/protocol.ts';
-import { search } from '../engine/core/index.js';
-import { VALUE_WEIGHTS, setValueWeights } from '../engine/core/evaluation-config.js';
-import { getGameStage, openingBook } from '../engine/js/search.js';
+import { decodeSquares, formatMove } from '../engine/codec.ts';
+import type { EncodedMove, WireBoard, WorkerRequest, WorkerResponse } from '../engine/protocol.ts';
 
 import {
   evaluateBoard,
@@ -26,6 +23,11 @@ const evaluatePieceInfo = (pieceInfo: {
   safety: pieceInfo.safetyValue * VALUE_WEIGHTS.safety
 });
 
+import {
+  getGameStage
+} from '../engine/js/search.js';
+
+
 import { 
   getValidMoves,
   checkGameState,
@@ -33,7 +35,16 @@ import {
   isValidPlacement
 } from '../engine/js/search-ui.js';
 
+import {
+  createSearchEngine,
+  searchContext,
+  VALUE_WEIGHTS,
+  setValueWeights
+} from '../engine/core/index.js';
+import { logPerfStats, openingBook, snapshotPerfStats } from '../engine/js/search.js';
+
 type Emit = (message: WorkerResponse) => void;
+const searchEngine = createSearchEngine();
 
 const gameStage = (): 'early' | 'mid' | 'late' => getGameStage();
 
@@ -105,45 +116,65 @@ export const handleWorkerRequest = (request: WorkerRequest, emit: Emit): void =>
 
     switch (type) {
       case 'SEARCH': {
-        const { gameId, mode, exactRootScores, excludedRootMoves, ...options } = payload;
+        const board = payload.board;
         emit({
           type: 'SEARCH_STARTED',
           payload: {
-            gameId,
-            turn: options.turn,
-            depth: options.depth,
-            ply: options.ply ?? 0
+            gameId: payload.gameId,
+            turn: payload.turn,
+            depth: payload.depth,
+            ply: payload.ply ?? 0
           }
         });
 
-        const excludedMoves = [];
-        for (const move of excludedRootMoves ?? []) {
-          if (move?.from != null && move.to != null) excludedMoves.push(encodeMove(move));
-        }
-        const result = search({
-          ...options,
-          mode: mode === 'analysis' || exactRootScores ? 'analysis' : 'play',
-          excludedRootMoves: excludedMoves
-        }, (info) => {
+        const reportSearchProgress = (info: Record<string, unknown>) => {
           emit({
             type: 'SEARCH_PROGRESS',
-            payload: { gameId, ...info }
+            payload: {
+              gameId: payload.gameId,
+              phase: (info.phase as 'root-eval' | 'start' | 'depth' | 'book') || 'depth',
+              turn: info.turn as typeof payload.turn | undefined,
+              maxDepth: info.maxDepth as number | undefined,
+              completedDepth: info.completedDepth as number | undefined,
+              rootMoves: info.rootMoves as number | undefined,
+              bestMove: info.bestMove as EncodedMove | null | undefined,
+              score: info.score as number | undefined,
+              elapsedMs: info.elapsedMs as number | undefined
+            }
           });
+        };
+
+        const mode = payload.mode === 'analysis' || payload.exactRootScores
+          ? 'analysis'
+          : 'play';
+        const result = searchEngine.search(mode, {
+          ...payload,
+          board,
+          progress: reportSearchProgress
         });
-        const { fromBook, thinkingTime, perf } = result;
-        if (perf && !fromBook) {
-          console.log(`Search stats (${options.turn}): ${perf.elapsedMs}ms, nodes=${perf.alphaBetaCalls}, legal=${perf.legalMovesSearched}, leaves=${perf.fastLeafEvalCount}`);
-          console.log(`TT: ${perf.tt.hits}/${perf.tt.misses} (${perf.tt.hitRate}%), stores=${perf.tt.stores}, size=${perf.tt.currentSize}`);
-        }
+        const fromBook = !!result.fromBook;
+        const thinkingTime = fromBook ? 0 : (result.thinkingTime ?? 0);
+        const collectPerf = searchContext.collectMetrics || searchContext.profile;
+        if (collectPerf && !fromBook) logPerfStats(payload.turn);
         console.log(
-          `Search complete: game=${gameId}, time=${thinkingTime}ms, ` +
+          `Search complete: game=${payload.gameId}, time=${thinkingTime}ms, ` +
           `best=${formatMove(result.bestMove)} score=${result.bestMoveScore}, ` +
           `book=${fromBook}`
         );
 
         emit({
           type: 'SEARCH_COMPLETE',
-          payload: { gameId, ...result }
+          payload: {
+            bestMove: result.bestMove,
+            gameId: payload.gameId,
+            fromBook,
+            thinkingTime,
+            bestMoveSequence: result.bestMoveSequence,
+            bestMoveScore: result.bestMoveScore,
+            allMovesWithScores: result.allMovesWithScores || [],
+            completedDepth: result.completedDepth,
+            perf: collectPerf ? snapshotPerfStats() : null
+          }
         });
         return;
       }

@@ -1545,7 +1545,7 @@ const App: React.FC = () => {
                     ply,
                     gameId: capturedGameId,
                     openingBookEnabled,
-                    mode: 'play',
+                    exactRootScores: false,
                     excludedRootMoves: [...excludedRootMoves]
                 }
             });
@@ -3335,7 +3335,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     ply: moveHistory.length,
                     gameId: capturedGameId,
                     openingBookEnabled: openingBookEnabled,
-                    mode: 'analysis',
+                    exactRootScores: true,
                     exactRootLimit: analysisScale
                     }
                 });
@@ -4078,7 +4078,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     ply: 0,
                     gameId: newGameId,
                     openingBookEnabled,
-                    mode: 'analysis',
+                    exactRootScores: true,
                     exactRootLimit: analysisScale
                 }
             });

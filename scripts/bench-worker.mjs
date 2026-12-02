@@ -1,9 +1,9 @@
 import { parentPort } from 'node:worker_threads';
 import { performance, PerformanceObserver } from 'node:perf_hooks';
-import { search } from '../src/engine/core/index.js';
-import { snapshotPerfStats } from '../src/engine/js/search.js';
+import { createSearchEngine } from '../src/engine/core/index.js';
 
 console.log = () => {};
+const searchEngine = createSearchEngine();
 
 parentPort.on('message', ({ type, payload }) => {
   if (type !== 'SEARCH') return;
@@ -18,19 +18,26 @@ parentPort.on('message', ({ type, payload }) => {
   observer.observe({ entryTypes: ['gc'], buffered: false });
   gc.heapBefore = process.memoryUsage().heapUsed;
   const started = performance.now();
-  const { gameId, ...options } = payload;
-  const result = search(options);
+  const mode = payload.mode === 'analysis' || payload.exactRootScores
+    ? 'analysis'
+    : 'play';
+  const result = searchEngine.search(mode, {
+    ...payload,
+    progress: () => {}
+  });
   const thinkingTime = Math.round(performance.now() - started);
   gc.heapAfter = process.memoryUsage().heapUsed;
   observer.disconnect();
+  const fromBook = !!result.fromBook;
 
   parentPort.postMessage({
     type: 'SEARCH_COMPLETE',
     payload: {
       ...result,
-      gameId,
+      gameId: payload.gameId,
+      fromBook,
       thinkingTime,
-      perf: result.perf ?? snapshotPerfStats(),
+      perf: searchEngine.snapshotPerfStats(),
       gc,
     }
   });

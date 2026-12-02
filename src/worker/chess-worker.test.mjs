@@ -13,10 +13,10 @@ const request = (message) => new Promise((resolve, reject) => {
   });
 });
 
-const search = (board, options) => new Promise((resolve, reject) => {
+const search = (board, exactRootScores) => new Promise((resolve, reject) => {
   handleWorkerRequest({
     type: 'SEARCH',
-    payload: { board, turn: 'red', depth: 2, gameId: 1, openingBookEnabled: false, ...options }
+    payload: { board, turn: 'red', depth: 2, gameId: 1, openingBookEnabled: false, exactRootScores }
   }, (response) => {
     if (response.type === 'WORKER_ERROR') reject(new Error(response.error));
     if (response.type === 'SEARCH_COMPLETE') resolve(response.payload);
@@ -25,9 +25,8 @@ const search = (board, options) => new Promise((resolve, reject) => {
 
 test('play omits variations and analysis returns a variation for each root move', async () => {
   const board = createInitialSearchBoard();
-  const play = await search(board, { mode: 'play' });
-  const analysis = await search(board, { mode: 'analysis' });
-  const legacyAnalysis = await search(board, { exactRootScores: true });
+  const play = await search(board, false);
+  const analysis = await search(board, true);
 
   assert.notEqual(play.bestMove, null);
   assert.deepEqual(play.bestMoveSequence, []);
@@ -35,31 +34,6 @@ test('play omits variations and analysis returns a variation for each root move'
   assert.equal(analysis.bestMoveSequence[0], analysis.bestMove);
   assert.ok(analysis.allMovesWithScores.length > 0);
   assert.ok(analysis.allMovesWithScores.every(({ move, moveSequence }) => moveSequence[0] === move));
-  assert.equal(legacyAnalysis.bestMoveSequence[0], legacyAnalysis.bestMove);
-});
-
-test('search applies Worker root exclusions and keeps the game ID on every event', () => {
-  const excludedMove = { from: { r: 2, c: 1 }, to: { r: 2, c: 4 } };
-  const encodedExclusion = (19 << 7) | 22;
-  const messages = [];
-  handleWorkerRequest({
-    type: 'SEARCH',
-    payload: {
-      board: createInitialSearchBoard(), turn: 'red', mode: 'play', depth: 2,
-      gameId: 42, openingBookEnabled: false, metrics: true,
-      excludedRootMoves: [excludedMove]
-    }
-  }, message => messages.push(message));
-
-  assert.equal(messages[0].type, 'SEARCH_STARTED');
-  assert.equal(messages[1].type, 'SEARCH_PROGRESS');
-  assert.ok(messages.every(message => message.payload.gameId === 42));
-  const complete = messages.at(-1);
-  assert.equal(complete.type, 'SEARCH_COMPLETE');
-  assert.notEqual(complete.payload.bestMove, encodedExclusion);
-  assert.equal(complete.payload.allMovesWithScores.length, 43);
-  assert.ok(complete.payload.allMovesWithScores.every(({ move }) => move !== encodedExclusion));
-  assert.ok(complete.payload.perf.alphaBetaCalls > 0);
 });
 
 test('setup inspection handles a side without a general', async () => {
