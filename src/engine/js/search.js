@@ -161,8 +161,10 @@ const scratchLeafPalaceAttack = new Uint32Array(2);
 
 // 关系 mask：最多 32 子（中国象棋满盘），bit i = piecesInfo[i]
 let leafRelationScratchFresh = false;
-const scratchLeafAttackBySlot = new Uint32Array(32);
-const scratchLeafGuardBySlot = new Uint32Array(32);
+// 攻击/保护关系共用一块缓冲，每个叶子只需清零一次。
+const scratchLeafRelationWords = new Uint32Array(64);
+const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
+const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
 const leafCheckpoints = [createLeafCheckpoint(), createLeafCheckpoint()];
 const leafDirtySlots = new Uint32Array(64);
 const leafFrameAtPly = new Uint8Array(leafDirtySlots.length);
@@ -335,9 +337,11 @@ const runWithPieceState = (board, fn) => {
     return result;
 };
 
-const makeSearchMove = (
-    state, fromSq, toSq, moverCode, capturedCode, fromR, fromC, toR, toC
-) => {
+const makeSearchMove = (state, fromSq, toSq, moverCode, capturedCode) => {
+    const fromR = SQ_ROW[fromSq];
+    const fromC = SQ_COL[fromSq];
+    const toR = SQ_ROW[toSq];
+    const toC = SQ_COL[toSq];
     const moverSlot = state.squareToSlot[fromSq];
     const capturedSlot = state.squareToSlot[toSq];
     const moverIsRed = moverCode < 8;
@@ -395,8 +399,12 @@ const makeSearchMove = (
 };
 
 const unmakeSearchMove = (
-    state, fromSq, toSq, moverSlot, capturedSlot, moverCode, capturedCode, fromR, fromC, toR, toC
+    state, fromSq, toSq, moverSlot, capturedSlot, moverCode, capturedCode
 ) => {
+    const fromR = SQ_ROW[fromSq];
+    const fromC = SQ_COL[fromSq];
+    const toR = SQ_ROW[toSq];
+    const toC = SQ_COL[toSq];
     const moverIsRed = moverCode < 8;
     const moverRowOccupancy = moverIsRed ? state.redRowOccupancy : state.blackRowOccupancy;
     occupancyScanGen++;
@@ -452,11 +460,14 @@ const unmakeSearchMove = (
 };
 
 // 完整检查 = 同线车炮/兵闪将 + 腾马腿闪将。保留原函数名避免大范围修改。
-const moveTouchesLineOrUnblockedHorseCheck = (
-    state, attackerIsRed, generalSq, gr, gc,
-    fromR, fromC, toR, toC
-) => {
+const moveTouchesLineOrUnblockedHorseCheck = (state, attackerIsRed, generalSq, fromSq, toSq) => {
     const squareCodes = state.squareCodes;
+    const gr = SQ_ROW[generalSq];
+    const gc = SQ_COL[generalSq];
+    const fromR = SQ_ROW[fromSq];
+    const fromC = SQ_COL[fromSq];
+    const toR = SQ_ROW[toSq];
+    const toC = SQ_COL[toSq];
     const fromOnRank = fromR === gr;
     const fromOnFile = fromC === gc;
     const toOnRank = toR === gr;
@@ -520,7 +531,6 @@ const moveTouchesLineOrUnblockedHorseCheck = (
 
     // --- 马段：腾马腿闪将（fromSq 必须是 general 斜对角邻居） ---
     if (Math.abs(fromR - gr) === 1 && Math.abs(fromC - gc) === 1) {
-        const fromSq = fromR * 9 + fromC;
         const horseCheckerData = SEARCH_HORSE_CHECKER_DATA;
         for (let i = SEARCH_HORSE_CHECKER_OFF[generalSq], n = SEARCH_HORSE_CHECKER_OFF[generalSq + 1]; i < n; i++) {
             const entry = horseCheckerData[i];
@@ -647,49 +657,35 @@ const moveResolvesKnownChecks = (fromSq, toSq, generalSq, checkInfo) => {
 };
 
 // 走子后是否使己方将不安全（飞将或被将）。调用前须已 makeSearchMove。
-const moveReceivesCheck = (
-    pieceState, color, fromSq, toSq, wasInCheck, checkInfo, fromR, fromC, toR, toC
-) => {
+const moveReceivesCheck = (pieceState, color, fromSq, toSq, wasInCheck, checkInfo) => {
     const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
     if (!wasInCheck) {
         if (generalSq === toSq) return isKingInCheckFromState(pieceState, color);
-        const gr = SQ_ROW[generalSq];
-        const gc = SQ_COL[generalSq];
-        if (fromR !== gr && fromC !== gc && toR !== gr && toC !== gc) {
-            const nearBase = generalSq * 3;
-            if (
-                (SEARCH_GIVES_CHECK_NEAR[nearBase + (fromSq >>> 5)] &
-                    (1 << (fromSq & 31))) === 0
-            ) {
-                return false;
-            }
+        // 起点、落点都不与将同线，且起点不是马腿位：不可能暴露己方将。
+        const relBase = generalSq * REL_SQUARES;
+        if ((SEARCH_GENERAL_REL[relBase + fromSq] |
+            (SEARCH_GENERAL_REL[relBase + toSq] & GENERAL_REL_LINE)) === 0) {
+            return false;
         }
         return moveTouchesLineOrUnblockedHorseCheck(
-            pieceState, color !== SIDE_RED, generalSq, gr, gc,
-            fromR, fromC, toR, toC
+            pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
         );
     }
     if (checkInfo && checkInfo.count > 0) {
         if (generalSq === toSq) return isKingInCheckFromState(pieceState, color);
         if (!moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) return true;
         return moveTouchesLineOrUnblockedHorseCheck(
-            pieceState, color !== SIDE_RED, generalSq,
-            SQ_ROW[generalSq], SQ_COL[generalSq],
-            fromR, fromC, toR, toC
+            pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
         );
     }
     return isKingInCheckFromState(pieceState, color);
 };
 
 // generateCheckEvasions 已确认该非将帅着法能解除所有已知将军；这里只检查走子后新暴露的攻击。
-const moveReceivesCheckAfterKnownResolution = (
-    pieceState, color, fromSq, toSq, fromR, fromC, toR, toC
-) => {
+const moveReceivesCheckAfterKnownResolution = (pieceState, color, fromSq, toSq) => {
     const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
     return moveTouchesLineOrUnblockedHorseCheck(
-        pieceState, color !== SIDE_RED, generalSq,
-        SQ_ROW[generalSq], SQ_COL[generalSq],
-        fromR, fromC, toR, toC
+        pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
     );
 };
 
@@ -697,28 +693,34 @@ const moveReceivesCheckAfterKnownResolution = (
 // 搜索热路径使用延迟合法性（试走时检测），避免对剪枝未触及的着法做全量过滤
 const EMPTY_MOVE_LIST = [];
 const EMPTY_MOVE_SEQUENCE = [];
+
+// 着法列表：每层一块预分配的 Int32Array，条数由使用方自己持有。
+// 生成函数统一往 moves[scratchMoveCount++] 追加：入口处把它置为列表当前条数，
+// 返回后读回。普通数组的 length = 0 / length = n 会进运行时并丢弃或裁剪底层存储，
+// 等于每个节点重新分配一次着法表。
+// 容量按“32 个槽位全是车/炮、每子 17 步”的上界留足，标准子力远用不到这么多。
+const MOVE_LIST_CAPACITY = 32 * 17;
+const createMoveList = () => new Int32Array(MOVE_LIST_CAPACITY);
+let scratchMoveCount = 0;
+
 const scratchLegalDests = [];
-const scratchLegalEncoded = [];
+const scratchLegalEncoded = createMoveList();
 const scratchLegalCheckInfo = createCheckInfo();
-const filterLegalMoves = (fromSq, color, destSquares, wasInCheck, checkInfo) => {
+const filterLegalMoves = (fromSq, color, destSquares, destCount, wasInCheck, checkInfo) => {
     const validMoves = scratchLegalDests;
     validMoves.length = 0;
     const state = activeSearchPieceState;
-    const fromR = SQ_ROW[fromSq];
-    const fromC = SQ_COL[fromSq];
     const moverCode = state.squareCodes[fromSq];
-    for (let i = 0; i < destSquares.length; i++) {
+    for (let i = 0; i < destCount; i++) {
         const toSq = destSquares[i];
-        const toR = SQ_ROW[toSq];
-        const toC = SQ_COL[toSq];
         const capturedCode = state.squareCodes[toSq];
-        makeSearchMove(state, fromSq, toSq, moverCode, capturedCode, fromR, fromC, toR, toC);
+        makeSearchMove(state, fromSq, toSq, moverCode, capturedCode);
         const illegal = moveReceivesCheck(
-            state, color, fromSq, toSq, wasInCheck, checkInfo, fromR, fromC, toR, toC
+            state, color, fromSq, toSq, wasInCheck, checkInfo
         );
         unmakeSearchMove(
             state, fromSq, toSq, scratchSearchUndoMoverSlot, scratchSearchUndoCapturedSlot,
-            moverCode, capturedCode, fromR, fromC, toR, toC
+            moverCode, capturedCode
         );
         if (!illegal) validMoves.push(toSq);
     }
@@ -730,11 +732,10 @@ const sortMoveScoreScratch = [];
 const captureSortScoreScratch = [];
 
 // 未将军：吃子、killer、history。被将：吃子先于走将。
-const fillSearchMoveSortKeys = (moves, ttMove, killers, inCheck) => {
+const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
     const pieceState = activeSearchPieceState;
     const squareCodes = pieceState.squareCodes;
     const materialValues = pieceState.materialValues;
-    const moveCount = moves.length;
 
     for (let index = 0; index < moveCount; index++) {
         const move = moves[index];
@@ -780,11 +781,10 @@ const fillSearchMoveSortKeys = (moves, ttMove, killers, inCheck) => {
     }
 };
 
-const sortSearchMoves = (moves, ttMove, killers, inCheck) => {
+const sortSearchMoves = (moves, moveCount, ttMove, killers, inCheck) => {
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.sortMovesCount++;
-    fillSearchMoveSortKeys(moves, ttMove, killers, inCheck);
-    const moveCount = moves.length;
+    fillSearchMoveSortKeys(moves, moveCount, ttMove, killers, inCheck);
     for (let i = 1; i < moveCount; i++) {
         const move = moves[i];
         const priority = sortMovePriorityScratch[i];
@@ -811,8 +811,8 @@ const sortSearchMoves = (moves, ttMove, killers, inCheck) => {
 
 // 根节点专用：着法与 rootScores / rootSeqs 同步重排。
 const sortRootSearchMoves = (moves, ttMove, inCheck, scores) => {
-    fillSearchMoveSortKeys(moves, ttMove, null, inCheck);
     const moveCount = moves.length;
+    fillSearchMoveSortKeys(moves, moveCount, ttMove, null, inCheck);
     for (let i = 1; i < moveCount; i++) {
         const move = moves[i];
         const scoreVal = scores[i];
@@ -1030,6 +1030,11 @@ const SEARCH_HORSE_DEST_DATA = packedHorseDest.data;
 const SEARCH_HORSE_CHECKER_OFF = new Uint16Array(DEST_OFF_STRIDE);
 let SEARCH_HORSE_CHECKER_DATA = null;
 const SEARCH_GIVES_CHECK_NEAR = new Uint32Array(REL_SQUARES * 3);
+// [将格 * 90 + 格]：该格与将同行/同列（LINE），或处在马/兵能打将的格及其马腿上（NEAR）。
+// 走子涉及的两格都为 0 时不可能改变这枚将的受攻状态，热路径只查这一张表，不必拆 r/c。
+const GENERAL_REL_LINE = 1;
+const GENERAL_REL_NEAR = 2;
+const SEARCH_GENERAL_REL = new Uint8Array(REL_SQUARES * REL_SQUARES);
 // 数值安全只查询对方将所在九宫的空格。
 // bit 0: red attack is relevant (black palace); bit 1: black attack is relevant (red palace).
 const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
@@ -1076,6 +1081,15 @@ const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
     }
     SEARCH_HORSE_CHECKER_OFF[REL_SQUARES] = horseCheckerWords.length;
     SEARCH_HORSE_CHECKER_DATA = new Uint16Array(horseCheckerWords);
+
+    for (let kingSq = 0; kingSq < REL_SQUARES; kingSq++) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            let rel = 0;
+            if (SQ_ROW[sq] === SQ_ROW[kingSq] || SQ_COL[sq] === SQ_COL[kingSq]) rel |= GENERAL_REL_LINE;
+            if (SEARCH_GIVES_CHECK_NEAR[kingSq * 3 + (sq >>> 5)] & (1 << (sq & 31))) rel |= GENERAL_REL_NEAR;
+            SEARCH_GENERAL_REL[kingSq * REL_SQUARES + sq] = rel;
+        }
+    }
 })();
 
 // Ranks use 9-bit occupancy and files use 10-bit occupancy. Each lookup returns
@@ -1436,7 +1450,7 @@ const appendBlockedCaptures = (moves, fromSq, destData, destStart, destEnd, squa
         const toSq = packed & 127;
         const targetCode = squareCodes[toSq];
         if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1447,7 +1461,7 @@ const appendBlockedQuiets = (moves, fromSq, destData, destStart, destEnd, square
         if (squareCodes[packed >>> 7] !== 0) continue;
         const toSq = packed & 127;
         if (squareCodes[toSq] === 0) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1461,7 +1475,7 @@ const appendBlockedMoves = (moves, fromSq, destData, destStart, destEnd, squareC
             if (!targetMask[toSq]) continue;
             const targetCode = squareCodes[toSq];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | toSq);
+                moves[scratchMoveCount++] = (fromSq << 7) | toSq;
             }
         }
         return;
@@ -1472,7 +1486,7 @@ const appendBlockedMoves = (moves, fromSq, destData, destStart, destEnd, squareC
         const toSq = packed & 127;
         const targetCode = squareCodes[toSq];
         if (targetCode === 0 || (targetCode < 8) !== isRed) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1482,7 +1496,7 @@ const appendUnblockedCaptures = (moves, fromSq, destData, destStart, destEnd, sq
         const toSq = destData[i];
         const targetCode = squareCodes[toSq];
         if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1491,7 +1505,7 @@ const appendUnblockedQuiets = (moves, fromSq, destData, destStart, destEnd, squa
     for (let i = destStart; i < destEnd; i++) {
         const toSq = destData[i];
         if (squareCodes[toSq] === 0) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1503,7 +1517,7 @@ const appendUnblockedMoves = (moves, fromSq, destData, destStart, destEnd, squar
             if (!targetMask[toSq]) continue;
             const targetCode = squareCodes[toSq];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | toSq);
+                moves[scratchMoveCount++] = (fromSq << 7) | toSq;
             }
         }
         return;
@@ -1512,7 +1526,7 @@ const appendUnblockedMoves = (moves, fromSq, destData, destStart, destEnd, squar
         const toSq = destData[i];
         const targetCode = squareCodes[toSq];
         if (targetCode === 0 || (targetCode < 8) !== isRed) {
-            moves.push((fromSq << 7) | toSq);
+            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
         }
     }
 };
@@ -1551,14 +1565,14 @@ const appendHorseCaptures = (moves, fromSq, destData, destStart, destEnd, square
         if (d0 !== HORSE_NO_DEST) {
             const targetCode = squareCodes[d0];
             if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | d0);
+                moves[scratchMoveCount++] = (fromSq << 7) | d0;
             }
         }
         const d1 = (packed >>> 14) & 127;
         if (d1 !== HORSE_NO_DEST) {
             const targetCode = squareCodes[d1];
             if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | d1);
+                moves[scratchMoveCount++] = (fromSq << 7) | d1;
             }
         }
     }
@@ -1570,11 +1584,11 @@ const appendHorseQuiets = (moves, fromSq, destData, destStart, destEnd, squareCo
         if (squareCodes[packed & 127] !== 0) continue;
         const d0 = (packed >>> 7) & 127;
         if (d0 !== HORSE_NO_DEST && squareCodes[d0] === 0) {
-            moves.push((fromSq << 7) | d0);
+            moves[scratchMoveCount++] = (fromSq << 7) | d0;
         }
         const d1 = (packed >>> 14) & 127;
         if (d1 !== HORSE_NO_DEST && squareCodes[d1] === 0) {
-            moves.push((fromSq << 7) | d1);
+            moves[scratchMoveCount++] = (fromSq << 7) | d1;
         }
     }
 };
@@ -1587,14 +1601,14 @@ const appendHorseMoves = (moves, fromSq, destData, destStart, destEnd, squareCod
         if (d0 !== HORSE_NO_DEST && (!targetMask || targetMask[d0])) {
             const targetCode = squareCodes[d0];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | d0);
+                moves[scratchMoveCount++] = (fromSq << 7) | d0;
             }
         }
         const d1 = (packed >>> 14) & 127;
         if (d1 !== HORSE_NO_DEST && (!targetMask || targetMask[d1])) {
             const targetCode = squareCodes[d1];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves.push((fromSq << 7) | d1);
+                moves[scratchMoveCount++] = (fromSq << 7) | d1;
             }
         }
     }
@@ -1618,13 +1632,13 @@ const appendLineEmpties = (moves, fromSq, firstSq, lastSq, stride, targetMask) =
     if (stride > 0) {
         for (let sq = firstSq; sq <= lastSq; sq += stride) {
             if (!targetMask || targetMask[sq]) {
-                moves.push((fromSq << 7) | sq);
+                moves[scratchMoveCount++] = (fromSq << 7) | sq;
             }
         }
     } else {
         for (let sq = firstSq; sq >= lastSq; sq += stride) {
             if (!targetMask || targetMask[sq]) {
-                moves.push((fromSq << 7) | sq);
+                moves[scratchMoveCount++] = (fromSq << 7) | sq;
             }
         }
     }
@@ -1634,7 +1648,7 @@ const appendSliderCapture = (moves, fromSq, sq, squareCodes, isRed, quietsOnly, 
     if (quietsOnly) return;
     const targetCode = squareCodes[sq];
     if ((targetCode < 8) !== isRed && (!targetMask || targetMask[sq])) {
-        moves.push((fromSq << 7) | sq);
+        moves[scratchMoveCount++] = (fromSq << 7) | sq;
     }
 };
 
@@ -2063,6 +2077,7 @@ const generateCheckEvasions = (moves, currentPlayer, pieceState, checkInfo) => {
     const slotToSquare = pieceState.slotToSquare;
     const resolveCount = fillResolveSquares(pieceState, generalSq, checkInfo, evasionResolveMask);
 
+    scratchMoveCount = 0;
     const n = collectOwnSlotsInScanOrder(pieceState, isRed);
     for (let i = 0; i < n; i++) {
         const slot = scratchOwnScanSlots[i];
@@ -2075,29 +2090,25 @@ const generateCheckEvasions = (moves, currentPlayer, pieceState, checkInfo) => {
             );
         }
     }
+    return scratchMoveCount;
 };
 
 const appendLegalEvasions = (out, color, pieceState, checkInfo) => {
     const encoded = scratchLegalEncoded;
-    encoded.length = 0;
-    generateCheckEvasions(encoded, color, pieceState, checkInfo);
-    for (let i = 0; i < encoded.length; i++) {
+    const count = generateCheckEvasions(encoded, color, pieceState, checkInfo);
+    for (let i = 0; i < count; i++) {
         const move = encoded[i];
         const fromSq = move >>> 7;
         const toSq = move & MOVE_TO_MASK;
-        const fromR = SQ_ROW[fromSq];
-        const fromC = SQ_COL[fromSq];
-        const toR = SQ_ROW[toSq];
-        const toC = SQ_COL[toSq];
         const moverCode = pieceState.squareCodes[fromSq];
         const capturedCode = pieceState.squareCodes[toSq];
-        makeSearchMove(pieceState, fromSq, toSq, moverCode, capturedCode, fromR, fromC, toR, toC);
+        makeSearchMove(pieceState, fromSq, toSq, moverCode, capturedCode);
         const unsafe = moveReceivesCheck(
-            pieceState, color, fromSq, toSq, true, checkInfo, fromR, fromC, toR, toC
+            pieceState, color, fromSq, toSq, true, checkInfo
         );
         unmakeSearchMove(
             pieceState, fromSq, toSq, scratchSearchUndoMoverSlot, scratchSearchUndoCapturedSlot,
-            moverCode, capturedCode, fromR, fromC, toR, toC
+            moverCode, capturedCode
         );
         if (!unsafe) out.push(move);
     }
@@ -2116,17 +2127,19 @@ const appendGeneratedStagedMoves = (
     const squareCodes = pieceState.squareCodes;
     const materialValues = pieceState.materialValues;
     const n = collectOwnSlotsInScanOrder(pieceState, currentPlayer === SIDE_RED);
+    scratchMoveCount = start;
     if (start === 0) {
         for (let i = 0; i < n; i++) {
             const slot = scratchOwnScanSlots[i];
-            const pieceStart = moves.length;
+            const pieceStart = scratchMoveCount;
             const pieceCode = slotCodes[slot];
             appendSearchPseudoMovesForPiece(
                 moves, slotToSquare[slot], pieceCode, pieceState,
                 capturesOnly, null, quietsOnly
             );
             const moverValue = materialValues[pieceCode & 7];
-            for (let index = pieceStart; index < moves.length; index++) {
+            const pieceEnd = scratchMoveCount;
+            for (let index = pieceStart; index < pieceEnd; index++) {
                 const move = moves[index];
                 let score = getHistoryScore(move);
                 if (capturesOnly) {
@@ -2142,15 +2155,16 @@ const appendGeneratedStagedMoves = (
     const special2 = start > 2 ? moves[2] : -1;
     for (let i = 0; i < n; i++) {
         const slot = scratchOwnScanSlots[i];
-        const pieceStart = moves.length;
+        const pieceStart = scratchMoveCount;
         const pieceCode = slotCodes[slot];
         appendSearchPseudoMovesForPiece(
             moves, slotToSquare[slot], pieceCode, pieceState,
             capturesOnly, null, quietsOnly
         );
         const moverValue = materialValues[pieceCode & 7];
+        const pieceEnd = scratchMoveCount;
         let write = pieceStart;
-        for (let read = pieceStart; read < moves.length; read++) {
+        for (let read = pieceStart; read < pieceEnd; read++) {
             const move = moves[read];
             if (move === special0 || move === special1 || move === special2) continue;
             let score = getHistoryScore(move);
@@ -2160,12 +2174,12 @@ const appendGeneratedStagedMoves = (
             moves[write] = move;
             sortMoveScoreScratch[write++] = score;
         }
-        moves.length = write;
+        scratchMoveCount = write;
     }
 };
 
 const appendValidatedStagedSpecial = (moves, move, pieceState, currentPlayer, quietOnly) => {
-    if (!move || matchesStagedPrefix(moves, moves.length, move)) return false;
+    if (!move || matchesStagedPrefix(moves, scratchMoveCount, move)) return false;
     const fromSq = move >>> 7;
     const toSq = move & MOVE_TO_MASK;
     const pieceCode = pieceState.squareCodes[fromSq];
@@ -2174,25 +2188,25 @@ const appendValidatedStagedSpecial = (moves, move, pieceState, currentPlayer, qu
     const targetCode = pieceState.squareCodes[toSq];
     if (quietOnly && targetCode !== 0) return false;
     if (!isSearchPseudoLegal(fromSq, toSq, pieceCode, pieceState)) return false;
-    moves.push(move);
+    moves[scratchMoveCount++] = move;
     return true;
 };
 
 // Appends exactly one stage: TT, quiet killers, captures, then quiets.
 // Later stages exclude only specials that were actually validated and appended.
 const appendTrueStagedMoves = (
-    moves, stage, currentPlayer, pieceState, ttMove, killers
+    moves, start, stage, currentPlayer, pieceState, ttMove, killers
 ) => {
-    const start = moves.length;
+    scratchMoveCount = start;
     if (stage === 0) {
         if (!ttMove) return 0;
         appendValidatedStagedSpecial(moves, ttMove, pieceState, currentPlayer, false);
-        return moves.length - start;
+        return scratchMoveCount - start;
     }
     if (stage === 1) {
         appendValidatedStagedSpecial(moves, killers[0], pieceState, currentPlayer, true);
         appendValidatedStagedSpecial(moves, killers[1], pieceState, currentPlayer, true);
-        const added = moves.length - start;
+        const added = scratchMoveCount - start;
         if (added === 2) {
             const __t0 = searchProfile ? performance.now() : 0;
             const first = moves[start];
@@ -2210,18 +2224,20 @@ const appendTrueStagedMoves = (
         appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, false, true);
     }
 
-    sortRangeStagedMoves(moves, start, moves.length);
-    return moves.length - start;
+    sortRangeStagedMoves(moves, start, scratchMoveCount);
+    return scratchMoveCount - start;
 };
 
+// 追加下一个非空阶段。新的条数留在 scratchMoveCount，没有后续着法时仍等于 moveCount。
 const advanceTrueStagedMoves = (
-    moves, nextStage, currentPlayer, pieceState, ttMove, killers
+    moves, moveCount, nextStage, currentPlayer, pieceState, ttMove, killers
 ) => {
+    scratchMoveCount = moveCount;
     while (nextStage < 4) {
         const stage = nextStage++;
         const started = searchProfile ? performance.now() : 0;
         const added = appendTrueStagedMoves(
-            moves, stage, currentPlayer, pieceState, ttMove, killers
+            moves, moveCount, stage, currentPlayer, pieceState, ttMove, killers
         );
         if (searchProfile) perfStats.prepareMoveGenMs += performance.now() - started;
         if (added > 0) break;
@@ -2254,8 +2270,7 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
     const elephantDestData = SEARCH_ELEPHANT_DEST_DATA;
     const horseDestOff = SEARCH_HORSE_DEST_OFF;
     const horseDestData = SEARCH_HORSE_DEST_DATA;
-    attackBySlot.fill(0);
-    guardBySlot.fill(0);
+    scratchLeafRelationWords.fill(0);
     scratchLeafPalaceAttack[0] = 0;
     scratchLeafPalaceAttack[1] = 0;
     const leafPalaceAttack = scratchLeafPalaceAttack;
@@ -2590,8 +2605,7 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
     const elephantDestData = SEARCH_ELEPHANT_DEST_DATA;
     const horseDestOff = SEARCH_HORSE_DEST_OFF;
     const horseDestData = SEARCH_HORSE_DEST_DATA;
-    attackBySlot.fill(0);
-    guardBySlot.fill(0);
+    scratchLeafRelationWords.fill(0);
     scratchLeafPalaceAttack[0] = 0;
     scratchLeafPalaceAttack[1] = 0;
     const leafPalaceAttack = scratchLeafPalaceAttack;
@@ -2972,11 +2986,11 @@ const seeMaterialByType = new Int32Array(8);
 
 // Only tree edges need checkpoint bookkeeping. Temporary legality probes and PV
 // extraction restore the board before any leaf evaluation.
-const makeIncrementalTreeMove = (state, from, to, mover, captured, fr, fc, tr, tc, depth) => {
+const makeIncrementalTreeMove = (state, from, to, mover, captured, depth) => {
     if (depth === 3 && leafPly < leafDirtySlots.length && leafFrameAtPly[leafPly] === 0) {
         refreshLeafCheckpoint(state, 1);
     }
-    makeSearchMove(state, from, to, mover, captured, fr, fc, tr, tc);
+    makeSearchMove(state, from, to, mover, captured);
 };
 
 const recordLegalTreeMove = (from, to) => {
@@ -2988,9 +3002,9 @@ const recordLegalTreeMove = (from, to) => {
     }
 };
 
-const unmakeIncrementalTreeMove = (state, from, to, slot, capturedSlot, mover, captured, fr, fc, tr, tc) => {
+const unmakeIncrementalTreeMove = (state, from, to, slot, capturedSlot, mover, captured) => {
     leafPly--;
-    unmakeSearchMove(state, from, to, slot, capturedSlot, mover, captured, fr, fc, tr, tc);
+    unmakeSearchMove(state, from, to, slot, capturedSlot, mover, captured);
 };
 
 let makeTreeMove = makeSearchMove;
@@ -3432,30 +3446,18 @@ const isKingInCheckFromState = (state, color) => {
 };
 
 // 已 make：增量判断本步是否将军。先按将线/马位腿/兵位快速否证。
-const moveGivesCheck = (state, checkedColor, fromSq, toSq, fromR, fromC, toR, toC) => {
+const moveGivesCheck = (state, checkedColor, fromSq, toSq) => {
     const checkedIsRed = checkedColor === SIDE_RED;
     const generalSq = checkedColor === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
     // Capturing a general leaves a terminal child without that king.
     if (generalSq < 0) return true;
-    const gr = SQ_ROW[generalSq];
-    const gc = SQ_COL[generalSq];
-    if (
-        fromR !== gr &&
-        toR !== gr &&
-        fromC !== gc &&
-        toC !== gc
-    ) {
-        const nearBase = generalSq * 3;
-        if (
-            (SEARCH_GIVES_CHECK_NEAR[nearBase + (fromSq >>> 5)] & (1 << (fromSq & 31))) === 0 &&
-            (SEARCH_GIVES_CHECK_NEAR[nearBase + (toSq >>> 5)] & (1 << (toSq & 31))) === 0
-        ) {
-            return false;
-        }
+    // 起点、落点都不与对方将同线，也都不在马/兵打将的近身位：不可能将军。
+    const relBase = generalSq * REL_SQUARES;
+    if ((SEARCH_GENERAL_REL[relBase + fromSq] | SEARCH_GENERAL_REL[relBase + toSq]) === 0) {
+        return false;
     }
     return moveTouchesLineOrUnblockedHorseCheck(
-        state, !checkedIsRed, generalSq, gr, gc,
-        fromR, fromC, toR, toC
+        state, !checkedIsRed, generalSq, fromSq, toSq
     ) || movedHorseOrSoldierChecksKing(state, !checkedIsRed, generalSq, toSq);
 };
 
@@ -3467,10 +3469,11 @@ const getValidMovesFromSq = (fromSq, inCheck, checkInfo) => {
   if (!pieceCode) return [];
   const side = pieceCode < 8 ? SIDE_RED : SIDE_BLACK;
   const encoded = scratchLegalEncoded;
-  encoded.length = 0;
+  scratchMoveCount = 0;
   appendSearchPseudoMovesForPiece(encoded, fromSq, pieceCode, state, false);
-  for (let i = 0; i < encoded.length; i++) encoded[i] &= MOVE_TO_MASK;
-  return filterLegalMoves(fromSq, side, encoded, inCheck, checkInfo);
+  const count = scratchMoveCount;
+  for (let i = 0; i < count; i++) encoded[i] &= MOVE_TO_MASK;
+  return filterLegalMoves(fromSq, side, encoded, count, inCheck, checkInfo);
 };
 
 
@@ -3882,9 +3885,9 @@ const appendScoredQuiescenceCapture = (
 ) => {
     const targetCode = pieceState.squareCodes[toSq];
     if (targetCode === 0 || (targetCode < 8) === isRed) return;
-    captureSortScoreScratch[moves.length] =
+    captureSortScoreScratch[scratchMoveCount] =
         pieceState.materialValues[targetCode & 7] * 16 - moverValue;
-    moves.push((fromSq << 7) | toSq);
+    moves[scratchMoveCount++] = (fromSq << 7) | toSq;
 };
 
 const appendScoredQuiescenceShortCaptures = (
@@ -3900,9 +3903,9 @@ const appendScoredQuiescenceShortCaptures = (
         }
         const targetCode = squareCodes[toSq];
         if (targetCode === 0 || (targetCode < 8) === isRed) continue;
-        captureSortScoreScratch[moves.length] =
+        captureSortScoreScratch[scratchMoveCount] =
             pieceState.materialValues[targetCode & 7] * 16 - moverValue;
-        moves.push((fromSq << 7) | toSq);
+        moves[scratchMoveCount++] = (fromSq << 7) | toSq;
     }
 };
 
@@ -4048,6 +4051,7 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
     const slotToSquare = pieceState.slotToSquare;
     const isRed = currentPlayer === SIDE_RED;
     const n = collectOwnSlotsInScanOrder(pieceState, isRed);
+    scratchMoveCount = 0;
     for (let i = 0; i < n; i++) {
         const slot = scratchOwnScanSlots[i];
         appendScoredQuiescenceCapturesForPiece(
@@ -4055,6 +4059,7 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
         );
     }
     if (searchProfile) perfStats.captureGenMs += performance.now() - __t0;
+    return scratchMoveCount;
 };
 
 // 叶关系 attackBySlot 直接展开吃子；外层扫描顺序与 generateQuiescenceMoves 一致。
@@ -4068,6 +4073,7 @@ const emitCapturesFromLeafRelations = (moves, currentPlayer, pieceState) => {
     const attackBySlot = scratchLeafAttackBySlot;
 
     // Leaf attack masks contain only opponents of their target.
+    let count = 0;
     let targetBits = scratchLeafAttackedTargetMask & enemyMask;
     while (targetBits !== 0) {
         const targetBit = targetBits & -targetBits;
@@ -4084,11 +4090,12 @@ const emitCapturesFromLeafRelations = (moves, currentPlayer, pieceState) => {
             const attackerSlot = 31 - Math.clz32(attackerBit);
             const fromSq = slotToSquare[attackerSlot];
             const moverValue = materialValues[slotCodes[attackerSlot] & 7];
-            captureSortScoreScratch[moves.length] = victimScore - moverValue;
-            moves.push((fromSq << 7) | toSq);
+            captureSortScoreScratch[count] = victimScore - moverValue;
+            moves[count++] = (fromSq << 7) | toSq;
         }
     }
     if (searchProfile) perfStats.emitCapturesFromRelMs += performance.now() - __t0;
+    return count;
 };
 
 const quiescenceMateValue = (currentPlayer) =>
@@ -4119,8 +4126,7 @@ const maxQuiescenceVictimValue = (state, currentPlayer) => {
 };
 
 // 静默搜索：stand-pat 用完整形势评估；仅对吃子延伸（QS≤3）
-const sortCaptures = (captures) => {
-    const captureCount = captures.length;
+const sortCaptures = (captures, captureCount) => {
     if (captureCount <= 1) return;
 
     // Stable insertion ordering exactly matches the previous numeric comparator.
@@ -4173,28 +4179,26 @@ const quiescence = (
 
     let moves = quiescenceMoveBuffers[qsPly];
     if (!moves) {
-        moves = [];
+        moves = createMoveList();
         quiescenceMoveBuffers[qsPly] = moves;
-    } else {
-        moves.length = 0;
     }
+    let moveCount;
     if (knownInCheck) {
-        generateCheckEvasions(moves, currentPlayer, state, checkInfo);
+        moveCount = generateCheckEvasions(moves, currentPlayer, state, checkInfo);
     } else if (leafRelationScratchFresh) {
-        emitCapturesFromLeafRelations(moves, currentPlayer, state);
+        moveCount = emitCapturesFromLeafRelations(moves, currentPlayer, state);
     } else {
-        generateQuiescenceMoves(currentPlayer, moves);
+        moveCount = generateQuiescenceMoves(currentPlayer, moves);
     }
-    const moveCount = moves.length;
     if (searchProfile) perfStats.quiescenceCaptureMoves += moveCount;
     if (moveCount === 0) return knownInCheck
         ? quiescenceMateValue(currentPlayer)
         : standPat;
 
     if (knownInCheck) {
-        sortSearchMoves(moves, null, null, false);
+        sortSearchMoves(moves, moveCount, null, null, false);
     } else if (moveCount > 1) {
-        sortCaptures(moves);
+        sortCaptures(moves, moveCount);
         if (collectSearchMetrics) perfStats.qsCaptureSortRan++;
     } else if (collectSearchMetrics) {
         perfStats.qsCaptureSortSkipped++;
@@ -4231,28 +4235,23 @@ const quiescence = (
         }
         const fromSq = move >>> 7;
         const moverCode = state.squareCodes[fromSq];
-        const fromR = SQ_ROW[fromSq];
-        const fromC = SQ_COL[fromSq];
-        const toR = SQ_ROW[toSq];
-        const toC = SQ_COL[toSq];
         const knownChecksResolved = knownInCheck &&
             fromSq !== checkedGeneralSq &&
             (checkInfo.count === 1 || !isCannonScreenSquare(fromSq, checkInfo));
-        makeTreeMove(state, fromSq, toSq, moverCode, capturedCode, fromR, fromC, toR, toC);
+        makeTreeMove(state, fromSq, toSq, moverCode, capturedCode);
         const undoMoverSlot = scratchSearchUndoMoverSlot;
         const undoCapturedSlot = scratchSearchUndoCapturedSlot;
         const receivesCheck = knownChecksResolved
             ? moveReceivesCheckAfterKnownResolution(
-                state, currentPlayer, fromSq, toSq, fromR, fromC, toR, toC
+                state, currentPlayer, fromSq, toSq
             )
             : moveReceivesCheck(
-                state, currentPlayer, fromSq, toSq, knownInCheck, checkInfo,
-                fromR, fromC, toR, toC
+                state, currentPlayer, fromSq, toSq, knownInCheck, checkInfo
             );
         if (receivesCheck) {
             unmakeSearchMove(
                 state, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
-                moverCode, capturedCode, fromR, fromC, toR, toC
+                moverCode, capturedCode
             );
             continue;
         }
@@ -4261,7 +4260,7 @@ const quiescence = (
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
         const childInCheck = moveGivesCheck(
-            state, nextPlayer, fromSq, toSq, fromR, fromC, toR, toC
+            state, nextPlayer, fromSq, toSq
         );
         legalMovesFound++;
         if (collectSearchMetrics) perfStats.legalMovesSearched++;
@@ -4275,7 +4274,7 @@ const quiescence = (
             );
         unmakeTreeMove(
             state, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
-            moverCode, capturedCode, fromR, fromC, toR, toC
+            moverCode, capturedCode
         );
 
         if (maximizing) {
@@ -4345,18 +4344,17 @@ const alphaBeta = (
 
     let moves = playStagedMoveBuffers[plyFromRoot];
     if (!moves) {
-        moves = [];
+        moves = createMoveList();
         playStagedMoveBuffers[plyFromRoot] = moves;
-    } else {
-        moves.length = 0;
     }
+    let moveCount = 0;
     if (knownInCheck) {
         const genStarted = searchProfile ? performance.now() : 0;
-        generateCheckEvasions(
+        moveCount = generateCheckEvasions(
             moves, currentPlayer, stagedPieceState, checkInfo
         );
         if (searchProfile) perfStats.prepareMoveGenMs += performance.now() - genStarted;
-        if (moves.length === 0) {
+        if (moveCount === 0) {
             const isInitiatorWinner = currentPlayer !== activeSearchInitiator;
             return (isInitiatorWinner ? 100000 : -100000) +
                 (isInitiatorWinner ? d : (searchDepth - d));
@@ -4396,11 +4394,12 @@ const alphaBeta = (
     let nextTrueStagedStage = 0;
     if (!knownInCheck) {
         nextTrueStagedStage = advanceTrueStagedMoves(
-            moves, nextTrueStagedStage, currentPlayer, stagedPieceState,
+            moves, 0, nextTrueStagedStage, currentPlayer, stagedPieceState,
             ttMove, killersAtDepth
         );
+        moveCount = scratchMoveCount;
     } else {
-        moves = sortSearchMoves(moves, ttMove, killersAtDepth, knownInCheck);
+        moves = sortSearchMoves(moves, moveCount, ttMove, killersAtDepth, knownInCheck);
     }
 
     let bestEval = maximizing ? -SEARCH_INF : SEARCH_INF;
@@ -4408,43 +4407,39 @@ const alphaBeta = (
     let legalMovesFound = 0;
 
     for (let moveIndex = 0; ; moveIndex++) {
-        if (moveIndex >= moves.length) {
+        if (moveIndex >= moveCount) {
             if (knownInCheck) break;
-            const before = moves.length;
+            const before = moveCount;
             nextTrueStagedStage = advanceTrueStagedMoves(
-                moves, nextTrueStagedStage, currentPlayer, stagedPieceState,
+                moves, before, nextTrueStagedStage, currentPlayer, stagedPieceState,
                 ttMove, killersAtDepth
             );
-            if (moves.length === before) break;
+            moveCount = scratchMoveCount;
+            if (moveCount === before) break;
         }
         const move = moves[moveIndex];
         const fromSq = move >>> 7;
         const toSq = move & MOVE_TO_MASK;
         const moverCode = stagedPieceState.squareCodes[fromSq];
         const capturedCode = stagedPieceState.squareCodes[toSq];
-        const fromR = SQ_ROW[fromSq];
-        const fromC = SQ_COL[fromSq];
-        const toR = SQ_ROW[toSq];
-        const toC = SQ_COL[toSq];
         const isCapture = capturedCode !== 0;
         const knownChecksResolved = knownInCheck &&
             fromSq !== checkedGeneralSq &&
             (checkInfo.count === 1 || !isCannonScreenSquare(fromSq, checkInfo));
-        makeTreeMove(stagedPieceState, fromSq, toSq, moverCode, capturedCode, fromR, fromC, toR, toC, d);
+        makeTreeMove(stagedPieceState, fromSq, toSq, moverCode, capturedCode, d);
         const undoMoverSlot = scratchSearchUndoMoverSlot;
         const undoCapturedSlot = scratchSearchUndoCapturedSlot;
         const receivesCheck = knownChecksResolved
             ? moveReceivesCheckAfterKnownResolution(
-                stagedPieceState, currentPlayer, fromSq, toSq, fromR, fromC, toR, toC
+                stagedPieceState, currentPlayer, fromSq, toSq
             )
             : moveReceivesCheck(
-                stagedPieceState, currentPlayer, fromSq, toSq, knownInCheck, checkInfo,
-                fromR, fromC, toR, toC
+                stagedPieceState, currentPlayer, fromSq, toSq, knownInCheck, checkInfo
             );
         if (receivesCheck) {
             unmakeSearchMove(
                 stagedPieceState, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
-                moverCode, capturedCode, fromR, fromC, toR, toC
+                moverCode, capturedCode
             );
             continue;
         }
@@ -4452,7 +4447,7 @@ const alphaBeta = (
         const nextHash = childBoardHash(
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
-        const childInCheck = moveGivesCheck(stagedPieceState, nextPlayer, fromSq, toSq, fromR, fromC, toR, toC);
+        const childInCheck = moveGivesCheck(stagedPieceState, nextPlayer, fromSq, toSq);
         legalMovesFound++;
         if (collectSearchMetrics) perfStats.legalMovesSearched++;
         // LMR：未将军时，靠后的安静着先减深空窗；看起来能改进 α/β 再全深回搜
@@ -4532,7 +4527,7 @@ const alphaBeta = (
         }
         unmakeTreeMove(
             stagedPieceState, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
-            moverCode, capturedCode, fromR, fromC, toR, toC
+            moverCode, capturedCode
         );
 
         if (maximizing) {
@@ -4592,32 +4587,26 @@ const appendPvFromTt = (sequence, turn, boardHash, maxPly) => {
     const moverCode = state.squareCodes[from];
     const capturedCode = state.squareCodes[to];
     if (!moverCode || ((moverCode < 8) !== (currentTurn === SIDE_RED))) break;
-    const fromR = SQ_ROW[from];
-    const fromC = SQ_COL[from];
-    const toR = SQ_ROW[to];
-    const toC = SQ_COL[to];
-    makeSearchMove(state, from, to, moverCode, capturedCode, fromR, fromC, toR, toC);
+    makeSearchMove(state, from, to, moverCode, capturedCode);
     const undoMoverSlot = scratchSearchUndoMoverSlot;
     const undoCapturedSlot = scratchSearchUndoCapturedSlot;
-    if (moveReceivesCheck(state, currentTurn, from, to, true, null, fromR, fromC, toR, toC)) {
+    if (moveReceivesCheck(state, currentTurn, from, to, true, null)) {
       unmakeSearchMove(
         state, from, to, undoMoverSlot, undoCapturedSlot,
-        moverCode, capturedCode, fromR, fromC, toR, toC
+        moverCode, capturedCode
       );
       break;
     }
     sequence.push(move);
     undo.push(
-      from, to, undoMoverSlot, undoCapturedSlot, moverCode, capturedCode,
-      fromR, fromC, toR, toC
+      from, to, undoMoverSlot, undoCapturedSlot, moverCode, capturedCode
     );
     hash = childBoardHash(hash, from, to, moverCode, capturedCode);
     currentTurn ^= 1;
   }
-  for (let i = undo.length - 10; i >= 0; i -= 10) {
+  for (let i = undo.length - 6; i >= 0; i -= 6) {
     unmakeSearchMove(
-      state, undo[i], undo[i + 1], undo[i + 2], undo[i + 3],
-      undo[i + 4], undo[i + 5], undo[i + 6], undo[i + 7], undo[i + 8], undo[i + 9]
+      state, undo[i], undo[i + 1], undo[i + 2], undo[i + 3], undo[i + 4], undo[i + 5]
     );
   }
 };
@@ -4891,16 +4880,15 @@ const searchBestMove = (
 
   let completedDepth = 0;
 
-  // At d10 the expensive exact-root analysis is confined to the final pass.
-  const incrementalStartDepth = maxDepth > 10 ? 1 : (analysisSequences ? 10 : 0);
+  // 整次搜索都走增量叶关系。根检查点（frame 0）只依赖根局面，各迭代深度共用一份；
+  // 这些钩子由 runRootSearch 的 finally 统一还原。
+  leafPly = 0;
+  refreshLeafCheckpoint(rootPieceState, 0);
+  makeTreeMove = makeIncrementalTreeMove;
+  unmakeTreeMove = unmakeIncrementalTreeMove;
+  searchLeafRelations = calculateIncrementalLeafRelations;
+
   for (let currentDepth = 1; currentDepth <= maxDepth; currentDepth++) {
-    if (currentDepth === incrementalStartDepth) {
-      leafPly = 0;
-      refreshLeafCheckpoint(rootPieceState, 0);
-      makeTreeMove = makeIncrementalTreeMove;
-      unmakeTreeMove = unmakeIncrementalTreeMove;
-      searchLeafRelations = calculateIncrementalLeafRelations;
-    }
     // 浅层最佳着 + TT 着排到最前，供本层 PVS 第一着全窗使用
     const ttBase = transpositionTable.retrieve(rootTTKey);
     const ttMove = ttBase >= 0 ? (ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT) || null : null;
@@ -4918,13 +4906,9 @@ const searchBestMove = (
       const rootToSq = encodedRootMove & MOVE_TO_MASK;
       const moverCode = rootPieceState.squareCodes[rootFromSq];
       const capturedCode = rootPieceState.squareCodes[rootToSq];
-      const rootFromR = SQ_ROW[rootFromSq];
-      const rootFromC = SQ_COL[rootFromSq];
-      const rootToR = SQ_ROW[rootToSq];
-      const rootToC = SQ_COL[rootToSq];
       makeTreeMove(
         rootPieceState, rootFromSq, rootToSq,
-        moverCode, capturedCode, rootFromR, rootFromC, rootToR, rootToC
+        moverCode, capturedCode
       );
       if (leafPly >= 0) recordLegalTreeMove(rootFromSq, rootToSq);
       const rootUndoMoverSlot = scratchSearchUndoMoverSlot;
@@ -4933,8 +4917,7 @@ const searchBestMove = (
         rootHash, rootFromSq, rootToSq, moverCode, capturedCode
       );
       const childInCheck = moveGivesCheck(
-        rootPieceState, nextSide, rootFromSq, rootToSq,
-        rootFromR, rootFromC, rootToR, rootToC
+        rootPieceState, nextSide, rootFromSq, rootToSq
       );
 
       rootAlpha = searchRootMove(
@@ -4943,8 +4926,7 @@ const searchBestMove = (
 
       unmakeTreeMove(
         rootPieceState, rootFromSq, rootToSq,
-        rootUndoMoverSlot, rootUndoCapturedSlot, moverCode, capturedCode,
-        rootFromR, rootFromC, rootToR, rootToC
+        rootUndoMoverSlot, rootUndoCapturedSlot, moverCode, capturedCode
       );
     }
 
