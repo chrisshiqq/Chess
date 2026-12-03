@@ -1,7 +1,7 @@
 /* eslint-disable no-restricted-globals */
 
 import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
-import { createLeafCheckpoint, indexLeafCheckpoint } from './leaf-checkpoint.js';
+import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
 import {
     SEARCH_CODE_TO_ZOBRIST,
     cellToSearchCode
@@ -165,9 +165,15 @@ let leafRelationScratchFresh = false;
 const scratchLeafRelationWords = new Uint32Array(64);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
 const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
-const leafCheckpoints = [createLeafCheckpoint(), createLeafCheckpoint()];
+// 检查点按搜索路径成栈：frame 0 是根局面，路径上每个剩余深度 >= LEAF_CHECKPOINT_MIN_DEPTH 的节点
+// 在父检查点之上增量派生自己的 frame。一个节点只写 frame + 1，祖先用的 frame 都不大于它，
+// 所以回溯时不需要还原任何东西。
+const LEAF_CHECKPOINT_MIN_DEPTH = 2;
 const leafDirtySlots = new Uint32Array(64);
 const leafFrameAtPly = new Uint8Array(leafDirtySlots.length);
+const leafCheckpoints = Array.from({ length: leafDirtySlots.length }, createLeafCheckpoint);
+const LEAF_NO_BASE_MOBILITY = new Uint8Array(32);
+let scratchLeafPalaceSources = 0;
 let leafPly = -1; // Active only during searches using incremental leaf relations.
 const scratchPinRank = new Int8Array(32);
 const scratchPinFile = new Int8Array(32);
@@ -2585,7 +2591,8 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
 };
 
 // Sparse rebuild of changed slots; checkpoints also record per-piece contributions.
-const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
+// 机动力按“相对 baseMobility 的差值”累加：调用方加上检查点总数即可，不必再对未变动的子求和。
+const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot = null) => {
     const squareCodes = pieceState.squareCodes;
     const squareToSlot = pieceState.squareToSlot;
     const slotCodes = pieceState.slotCodes;
@@ -2612,6 +2619,7 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
     let redMobility = 0;
     let blackMobility = 0;
     let attackedTargetMask = 0;
+    let palaceSources = 0;
 
     while (sourceMask) {
         const bit = sourceMask & -sourceMask;
@@ -2647,8 +2655,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                 }
                 mobilityValue = destEnd - destStart - occupied;
                 if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 5: {
@@ -2671,8 +2677,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                 }
                 mobilityValue = destEnd - destStart - occupied;
                 if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 7: {
@@ -2694,8 +2698,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                             else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
                     }
                 }
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 4: {
@@ -2720,8 +2722,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                 }
                 mobilityValue = openCount - occupied;
                 if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 3: {
@@ -2763,8 +2763,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                         }
                     }
                 }
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 2: {
@@ -2833,8 +2831,6 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                         }
                     }
                 }
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             case 6: {
@@ -2903,18 +2899,22 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
                         }
                     }
                 }
-                if (isRed) redMobility += mobilityValue;
-                else blackMobility += mobilityValue;
                 break;
             }
             default:
                 break;
         }
+        const mobilityDelta = mobilityValue - baseMobility[slot];
+        if (isRed) redMobility += mobilityDelta;
+        else blackMobility += mobilityDelta;
         if (snapshot) {
+            const palace = leafPalaceAttack[colorIdx];
             snapshot.mobility[slot] = mobilityValue;
-            snapshot.palace[slot] = leafPalaceAttack[colorIdx];
+            snapshot.palace[slot] = palace;
+            if (palace !== 0) palaceSources |= bit;
         }
     }
+    scratchLeafPalaceSources = palaceSources;
     scratchLeafTotals[2] = redMobility;
     scratchLeafTotals[5] = blackMobility;
     scratchLeafAttackedTargetMask = attackedTargetMask >>> 0;
@@ -2922,13 +2922,70 @@ const buildLeafContributions = (pieceState, sourceMask, snapshot = null) => {
 
 const leafDestinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
 
+// 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
-    buildLeafContributions(state, state.redAliveMask | state.blackAliveMask, frame);
+    const alive = (state.redAliveMask | state.blackAliveMask) >>> 0;
+    buildLeafContributions(state, alive, LEAF_NO_BASE_MOBILITY, frame);
+    frame.alive = alive;
+    frame.redMobility = scratchLeafTotals[2];
+    frame.blackMobility = scratchLeafTotals[5];
     frame.attackedTargets = scratchLeafAttackedTargetMask;
+    frame.palaceSources = scratchLeafPalaceSources;
     frame.attacks.set(scratchLeafAttackBySlot);
     frame.guards.set(scratchLeafGuardBySlot); // Pins depend on the final child position.
-    indexLeafCheckpoint(frame, state, leafDestinations, collectSearchMetrics);
+    frame.watches.fill(0);
+    addLeafWatches(frame, state, leafDestinations, alive);
+    leafFrameAtPly[leafPly] = frameIndex;
+    leafDirtySlots[leafPly] = 0;
+    leafRelationScratchFresh = false;
+};
+
+// 增量检查点：在当前层所用检查点的基础上只重算脏子，写入 frameIndex。
+// 未变脏的子所依赖的格子都没变，它的贡献和 watch 条目可以原样沿用。
+const advanceLeafCheckpoint = (state, frameIndex) => {
+    const base = leafCheckpoints[leafFrameAtPly[leafPly]];
+    const frame = leafCheckpoints[frameIndex];
+    const alive = (state.redAliveMask | state.blackAliveMask) >>> 0;
+    const sources = alive & leafDirtySlots[leafPly];
+    const keep = alive & ~sources;
+    const baseMobility = base.mobility;
+    frame.mobility.set(baseMobility);
+    frame.palace.set(base.palace);
+    buildLeafContributions(state, sources, baseMobility, frame);
+
+    let redMobility = base.redMobility + scratchLeafTotals[2];
+    let blackMobility = base.blackMobility + scratchLeafTotals[5];
+    let captured = base.alive & ~alive;
+    while (captured) {
+        const bit = captured & -captured;
+        captured ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        if (state.slotCodes[slot] < 8) redMobility -= baseMobility[slot];
+        else blackMobility -= baseMobility[slot];
+    }
+    frame.alive = alive;
+    frame.redMobility = redMobility;
+    frame.blackMobility = blackMobility;
+    frame.palaceSources = (base.palaceSources & keep) | scratchLeafPalaceSources;
+
+    const baseAttacks = base.attacks;
+    const baseGuards = base.guards;
+    const attacks = frame.attacks;
+    const guards = frame.guards;
+    let attackedTargets = 0;
+    for (let slot = 0; slot < 32; slot++) {
+        const attackers = scratchLeafAttackBySlot[slot] | (baseAttacks[slot] & keep);
+        attacks[slot] = attackers;
+        if (attackers !== 0) attackedTargets |= 1 << slot;
+        guards[slot] = scratchLeafGuardBySlot[slot] | (baseGuards[slot] & keep);
+    }
+    frame.attackedTargets = attackedTargets >>> 0;
+
+    const baseWatches = base.watches;
+    const watches = frame.watches;
+    for (let sq = 0; sq < REL_SQUARES; sq++) watches[sq] = baseWatches[sq] & keep;
+    addLeafWatches(frame, state, leafDestinations, sources);
     leafFrameAtPly[leafPly] = frameIndex;
     leafDirtySlots[leafPly] = 0;
     leafRelationScratchFresh = false;
@@ -2940,7 +2997,7 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     const dirty = leafDirtySlots[leafPly];
     const keep = aliveMask & ~dirty;
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
-    buildLeafContributions(pieceState, aliveMask & dirty);
+    buildLeafContributions(pieceState, aliveMask & dirty, frame.mobility);
     let targets = 0, relevantGuards = 0, targetCount = 0;
     let candidates = scratchLeafAttackedTargetMask | frame.attackedTargets;
     while (candidates) {
@@ -2960,12 +3017,18 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     scratchLeafAttackedTargetMask = targets >>> 0;
     if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
 
-    let bits = keep, mobility = 0;
-    for (let base = 0; bits; base += 16, bits >>>= 4) {
-        mobility += frame.mobilityTable[base + (bits & 15)];
+    // 脏子的差值已在上面累加；这里补上检查点总数，并扣掉检查点之后被吃掉的子。
+    let redMobility = frame.redMobility, blackMobility = frame.blackMobility;
+    let captured = frame.alive & ~aliveMask;
+    while (captured) {
+        const bit = captured & -captured;
+        captured ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        if (pieceState.slotCodes[slot] < 8) redMobility -= frame.mobility[slot];
+        else blackMobility -= frame.mobility[slot];
     }
-    scratchLeafTotals[2] += mobility & 1023;
-    scratchLeafTotals[5] += (mobility >>> 10) & 1023;
+    scratchLeafTotals[2] += redMobility;
+    scratchLeafTotals[5] += blackMobility;
     let palaceSources = keep & frame.palaceSources;
     while (palaceSources) {
         const bit = palaceSources & -palaceSources;
@@ -2973,7 +3036,18 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
         const slot = 31 - Math.clz32(bit);
         scratchLeafPalaceAttack[pieceState.slotCodes[slot] >>> 3] |= frame.palace[slot];
     }
-    if (collectSearchMetrics) perfStats.palaceMobilityAddsSaved += mobility >>> 20;
+    if (collectSearchMetrics) {
+        // 将/象/士的机动力直接取自检查点、没有重算的部分。
+        let saved = 0;
+        for (let bits = keep; bits; ) {
+            const bit = bits & -bits;
+            bits ^= bit;
+            const slot = 31 - Math.clz32(bit);
+            const type = pieceState.slotCodes[slot] & 7;
+            if (type === 1 || type === 4 || type === 5) saved += frame.mobility[slot];
+        }
+        perfStats.palaceMobilityAddsSaved += saved;
+    }
     if (searchProfile) perfStats.leafRelationsMs += performance.now() - relationStart;
     leafRelationScratchFresh = true;
 };
@@ -2987,8 +3061,10 @@ const seeMaterialByType = new Int32Array(8);
 // Only tree edges need checkpoint bookkeeping. Temporary legality probes and PV
 // extraction restore the board before any leaf evaluation.
 const makeIncrementalTreeMove = (state, from, to, mover, captured, depth) => {
-    if (depth === 3 && leafPly < leafDirtySlots.length && leafFrameAtPly[leafPly] === 0) {
-        refreshLeafCheckpoint(state, 1);
+    // 静搜不传 depth，不会建检查点。刷新后本层 dirty 归零，同一节点的后续着法不再重复刷新。
+    if (depth >= LEAF_CHECKPOINT_MIN_DEPTH && leafPly < leafDirtySlots.length &&
+        leafDirtySlots[leafPly] !== 0) {
+        advanceLeafCheckpoint(state, leafFrameAtPly[leafPly] + 1);
     }
     makeSearchMove(state, from, to, mover, captured);
 };
@@ -2999,6 +3075,14 @@ const recordLegalTreeMove = (from, to) => {
         const watches = leafCheckpoints[frame].watches;
         leafFrameAtPly[leafPly] = frame;
         leafDirtySlots[leafPly] = leafDirtySlots[leafPly - 1] | watches[from] | watches[to];
+    }
+};
+
+// 空步不改棋盘，但子节点仍占一层：它在自己这层建检查点，不会改写父节点所用的 frame。
+const recordNullTreeMove = () => {
+    if (++leafPly < leafDirtySlots.length) {
+        leafFrameAtPly[leafPly] = leafFrameAtPly[leafPly - 1];
+        leafDirtySlots[leafPly] = leafDirtySlots[leafPly - 1];
     }
 };
 
@@ -4375,6 +4459,7 @@ const alphaBeta = (
         const reduction = Math.min(searchNmpReduction, d - 1);
         const nullDepth = d - 1 - reduction;
         if (collectSearchMetrics) perfStats.nmpAttempts++;
+        recordNullTreeMove();
         const nullValue = maximizing
             ? alphaBeta(
                 nullDepth, beta - NULL_WINDOW, beta, nextPlayer,
@@ -4384,6 +4469,7 @@ const alphaBeta = (
                 nullDepth, alpha, alpha + NULL_WINDOW, nextPlayer,
                 searchDepth, boardHash, false, false
             );
+        leafPly--;
         if ((maximizing && nullValue >= beta) || (!maximizing && nullValue <= alpha)) {
             if (collectSearchMetrics) perfStats.nmpCutoffs++;
             return nullValue;
