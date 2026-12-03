@@ -165,6 +165,8 @@ let leafRelationScratchFresh = false;
 const scratchLeafRelationWords = new Uint32Array(64);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
 const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
+// 同一块缓冲的 8 字节视图，只用来清零。
+const scratchLeafRelationPairs = new Float64Array(scratchLeafRelationWords.buffer);
 // 检查点按搜索路径成栈：frame 0 是根局面，路径上每个剩余深度 >= LEAF_CHECKPOINT_MIN_DEPTH 的节点
 // 在父检查点之上增量派生自己的 frame。一个节点只写 frame + 1，祖先用的 frame 都不大于它，
 // 所以回溯时不需要还原任何东西。
@@ -1208,6 +1210,24 @@ const FILE_THIRD_LOW = SEARCH_FILE_LOOKUP.thirdLow;
 const FILE_ROOK_CONTROL = SEARCH_FILE_LOOKUP.rookControl;
 const FILE_CANNON_CONTROL = SEARCH_FILE_LOOKUP.cannonControl;
 
+// 车/炮在一条线上要查的全部结果压成一个字，叶关系每条线只读一次表：
+// bit 0-3 高位方向的目标位置，4-7 低位方向的目标位置（LINE_NO_TARGET 表示没有），
+// 8-11 空格机动力，12 起为可控制的空格位图。车的目标是第一个阻挡，炮是第二个。
+const LINE_NO_TARGET = 15;
+const packLineWords = (lookup, high, low, control) => {
+    const words = new Uint32Array(high.length);
+    for (let key = 0; key < words.length; key++) {
+        words[key] = (high[key] === 255 ? LINE_NO_TARGET : high[key]) |
+            ((low[key] === 255 ? LINE_NO_TARGET : low[key]) << 4) |
+            (lookup.mobility[key] << 8) | (control[key] << 12);
+    }
+    return words;
+};
+const RANK_ROOK_LINE = packLineWords(SEARCH_RANK_LOOKUP, RANK_FIRST_HIGH, RANK_FIRST_LOW, RANK_ROOK_CONTROL);
+const FILE_ROOK_LINE = packLineWords(SEARCH_FILE_LOOKUP, FILE_FIRST_HIGH, FILE_FIRST_LOW, FILE_ROOK_CONTROL);
+const RANK_CANNON_LINE = packLineWords(SEARCH_RANK_LOOKUP, RANK_SECOND_HIGH, RANK_SECOND_LOW, RANK_CANNON_CONTROL);
+const FILE_CANNON_LINE = packLineWords(SEARCH_FILE_LOOKUP, FILE_SECOND_HIGH, FILE_SECOND_LOW, FILE_CANNON_CONTROL);
+
 // 垫将：离开钉线会发现对方将。线外失去保护；钉线上仍可反吃。
 // 车/将面对面：整条横/竖线；炮隔两子：只能保那门炮；马腿：只能保那匹马。
 const pinOwnGuardSlot = (
@@ -1257,29 +1277,36 @@ const collectPinsFromKing = (pieceState, kingSq, kingIsRed, guardInterest) => {
     const squareToSlot = pieceState.squareToSlot;
     const r = SQ_ROW[kingSq];
     const c = SQ_COL[kingSq];
-    const rankKey = c * RANK_OCC_COUNT + pieceState.rowOccupancy[r];
     const fileKey = r * FILE_OCC_COUNT + pieceState.colOccupancy[c];
-    const rankBase = r * 9;
+    let first;
+    let second;
 
-    let first = RANK_FIRST_HIGH[rankKey];
-    let second = RANK_SECOND_HIGH[rankKey];
-    if (first !== 255 && second !== 255) {
-        const third = RANK_THIRD_HIGH[rankKey];
-        collectPinsOnRay(
-            squareCodes, squareToSlot, first, second, third,
-            rankBase + first, rankBase + second, rankBase + third,
-            kingIsRed, r, -1, guardInterest
-        );
-    }
-    first = RANK_FIRST_LOW[rankKey];
-    second = RANK_SECOND_LOW[rankKey];
-    if (first !== 255 && second !== 255) {
-        const third = RANK_THIRD_LOW[rankKey];
-        collectPinsOnRay(
-            squareCodes, squareToSlot, first, second, third,
-            rankBase + first, rankBase + second, rankBase + third,
-            kingIsRed, r, -1, guardInterest
-        );
+    // 横线上的垫将要有对方的车/将/炮在将所在的这条横线上。对方的子很少出现在这里，
+    // 这条线上没有对方的子时整段跳过。
+    const enemyRowOccupancy = kingIsRed ? pieceState.blackRowOccupancy : pieceState.redRowOccupancy;
+    if (enemyRowOccupancy[r] !== 0) {
+        const rankKey = c * RANK_OCC_COUNT + pieceState.rowOccupancy[r];
+        const rankBase = r * 9;
+        first = RANK_FIRST_HIGH[rankKey];
+        second = RANK_SECOND_HIGH[rankKey];
+        if (first !== 255 && second !== 255) {
+            const third = RANK_THIRD_HIGH[rankKey];
+            collectPinsOnRay(
+                squareCodes, squareToSlot, first, second, third,
+                rankBase + first, rankBase + second, rankBase + third,
+                kingIsRed, r, -1, guardInterest
+            );
+        }
+        first = RANK_FIRST_LOW[rankKey];
+        second = RANK_SECOND_LOW[rankKey];
+        if (first !== 255 && second !== 255) {
+            const third = RANK_THIRD_LOW[rankKey];
+            collectPinsOnRay(
+                squareCodes, squareToSlot, first, second, third,
+                rankBase + first, rankBase + second, rankBase + third,
+                kingIsRed, r, -1, guardInterest
+            );
+        }
     }
     first = FILE_FIRST_HIGH[fileKey];
     second = FILE_SECOND_HIGH[fileKey];
@@ -2613,12 +2640,22 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     const elephantDestData = SEARCH_ELEPHANT_DEST_DATA;
     const horseDestOff = SEARCH_HORSE_DEST_OFF;
     const horseDestData = SEARCH_HORSE_DEST_DATA;
-    scratchLeafRelationWords.fill(0);
-    scratchLeafPalaceAttack[0] = 0;
-    scratchLeafPalaceAttack[1] = 0;
-    const leafPalaceAttack = scratchLeafPalaceAttack;
+    // 每个叶子都要清一次关系缓冲。fill() 是内建函数调用，实测比这 32 次内联写入慢；
+    // 写成循环或抽成函数也都比展开慢。
+    const pairs = scratchLeafRelationPairs;
+    pairs[0] = 0; pairs[1] = 0; pairs[2] = 0; pairs[3] = 0;
+    pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
+    pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
+    pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
+    pairs[16] = 0; pairs[17] = 0; pairs[18] = 0; pairs[19] = 0;
+    pairs[20] = 0; pairs[21] = 0; pairs[22] = 0; pairs[23] = 0;
+    pairs[24] = 0; pairs[25] = 0; pairs[26] = 0; pairs[27] = 0;
+    pairs[28] = 0; pairs[29] = 0; pairs[30] = 0; pairs[31] = 0;
+    const countPalaceMobility = collectSearchMetrics && !snapshot;
     let redMobility = 0;
     let blackMobility = 0;
+    let redPalace = 0;
+    let blackPalace = 0;
     let attackedTargetMask = 0;
     let palaceSources = 0;
 
@@ -2630,10 +2667,10 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const pieceCode = slotCodes[slot];
         const pieceType = pieceCode & 7;
         const isRed = pieceCode < 8;
-        const colorIdx = isRed ? 0 : 1;
-        const attackTargetBit = isRed ? 1 : 2;
+        const colorIdx = pieceCode >>> 3;
+        const attackTargetBit = colorIdx + 1;
         let mobilityValue = 0;
-        if (snapshot) leafPalaceAttack[colorIdx] = 0;
+        let palace = 0;
 
         switch (pieceType) {
             case 1: {
@@ -2655,7 +2692,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
-                if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 5: {
@@ -2677,7 +2714,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
-                if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 7: {
@@ -2687,7 +2724,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     const targetCode = squareCodes[sq];
                     if (targetCode === 0) {
                         if (attackTarget[sq] & attackTargetBit) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         mobilityValue += 1;
                     } else {
@@ -2722,7 +2759,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = openCount - occupied;
-                if (collectSearchMetrics && !snapshot) perfStats.palaceMobilityAddsSaved += mobilityValue;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 3: {
@@ -2734,7 +2771,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                         const targetCode = squareCodes[d0];
                         if (targetCode === 0) {
                             if (attackTarget[d0] & attackTargetBit) {
-                                leafPalaceAttack[colorIdx] |= 1 << (d0 & 31);
+                                palace |= 1 << (d0 & 31);
                             }
                             mobilityValue += 1;
                         } else {
@@ -2751,7 +2788,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                         const targetCode = squareCodes[d1];
                         if (targetCode === 0) {
                             if (attackTarget[d1] & attackTargetBit) {
-                                leafPalaceAttack[colorIdx] |= 1 << (d1 & 31);
+                                palace |= 1 << (d1 & 31);
                             }
                             mobilityValue += 1;
                         } else {
@@ -2769,66 +2806,66 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             case 2: {
                 const r = SQ_ROW[fromSq];
                 const c = SQ_COL[fromSq];
-                const rankKey = c * RANK_OCC_COUNT + rowOccupancy[r];
-                const fileKey = r * FILE_OCC_COUNT + colOccupancy[c];
-                mobilityValue = RANK_MOBILITY[rankKey] + FILE_MOBILITY[fileKey];
-                const t0 = RANK_FIRST_HIGH[rankKey];
-                if (t0 !== 255) {
+                const rankLine = RANK_ROOK_LINE[c * RANK_OCC_COUNT + rowOccupancy[r]];
+                const fileLine = FILE_ROOK_LINE[r * FILE_OCC_COUNT + colOccupancy[c]];
+                mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
+                const t0 = rankLine & 15;
+                if (t0 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t1 = RANK_FIRST_LOW[rankKey];
-                if (t1 !== 255) {
+                const t1 = (rankLine >>> 4) & 15;
+                if (t1 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t2 = FILE_FIRST_HIGH[fileKey];
-                if (t2 !== 255) {
+                const t2 = fileLine & 15;
+                if (t2 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t3 = FILE_FIRST_LOW[fileKey];
-                if (t3 !== 255) {
+                const t3 = (fileLine >>> 4) & 15;
+                if (t3 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
                 if (isRed ? r >= 7 : r <= 2) {
-                    const rankControl = RANK_ROOK_CONTROL[rankKey];
+                    const rankControl = rankLine >>> 12;
                     if (rankControl & 0x38) {
                         if (rankControl & 8) {
                             const sq = r * 9 + 3;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         if (rankControl & 16) {
                             const sq = r * 9 + 4;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         if (rankControl & 32) {
                             const sq = r * 9 + 5;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                     }
                 }
                 if (c >= 3 && c <= 5) {
-                    const fileControl = FILE_ROOK_CONTROL[fileKey];
+                    const fileControl = fileLine >>> 12;
                     const fileMask = isRed ? 0x380 : 0x7;
                     if (fileControl & fileMask) {
                         const firstRow = isRed ? 7 : 0;
                         let sq = firstRow * 9 + c;
                         if (fileControl & (1 << firstRow)) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         sq += 9;
                         if (fileControl & (1 << (firstRow + 1))) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         sq += 9;
                         if (fileControl & (1 << (firstRow + 2))) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                     }
                 }
@@ -2837,66 +2874,66 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             case 6: {
                 const r = SQ_ROW[fromSq];
                 const c = SQ_COL[fromSq];
-                const rankKey = c * RANK_OCC_COUNT + rowOccupancy[r];
-                const fileKey = r * FILE_OCC_COUNT + colOccupancy[c];
-                mobilityValue = RANK_MOBILITY[rankKey] + FILE_MOBILITY[fileKey];
-                const t0 = RANK_SECOND_HIGH[rankKey];
-                if (t0 !== 255) {
+                const rankLine = RANK_CANNON_LINE[c * RANK_OCC_COUNT + rowOccupancy[r]];
+                const fileLine = FILE_CANNON_LINE[r * FILE_OCC_COUNT + colOccupancy[c]];
+                mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
+                const t0 = rankLine & 15;
+                if (t0 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t1 = RANK_SECOND_LOW[rankKey];
-                if (t1 !== 255) {
+                const t1 = (rankLine >>> 4) & 15;
+                if (t1 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t2 = FILE_SECOND_HIGH[fileKey];
-                if (t2 !== 255) {
+                const t2 = fileLine & 15;
+                if (t2 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
-                const t3 = FILE_SECOND_LOW[fileKey];
-                if (t3 !== 255) {
+                const t3 = (fileLine >>> 4) & 15;
+                if (t3 !== LINE_NO_TARGET) {
                     attackedTargetMask |= applyOccupiedSliderHit(
                         t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
                     );
                 }
                 if (isRed ? r >= 7 : r <= 2) {
-                    const rankControl = RANK_CANNON_CONTROL[rankKey];
+                    const rankControl = rankLine >>> 12;
                     if (rankControl & 0x38) {
                         if (rankControl & 8) {
                             const sq = r * 9 + 3;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         if (rankControl & 16) {
                             const sq = r * 9 + 4;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         if (rankControl & 32) {
                             const sq = r * 9 + 5;
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                     }
                 }
                 if (c >= 3 && c <= 5) {
-                    const fileControl = FILE_CANNON_CONTROL[fileKey];
+                    const fileControl = fileLine >>> 12;
                     const fileMask = isRed ? 0x380 : 0x7;
                     if (fileControl & fileMask) {
                         const firstRow = isRed ? 7 : 0;
                         let sq = firstRow * 9 + c;
                         if (fileControl & (1 << firstRow)) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         sq += 9;
                         if (fileControl & (1 << (firstRow + 1))) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                         sq += 9;
                         if (fileControl & (1 << (firstRow + 2))) {
-                            leafPalaceAttack[colorIdx] |= 1 << (sq & 31);
+                            palace |= 1 << (sq & 31);
                         }
                     }
                 }
@@ -2906,15 +2943,21 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                 break;
         }
         const mobilityDelta = mobilityValue - baseMobility[slot];
-        if (isRed) redMobility += mobilityDelta;
-        else blackMobility += mobilityDelta;
+        if (isRed) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
         if (snapshot) {
-            const palace = leafPalaceAttack[colorIdx];
             snapshot.mobility[slot] = mobilityValue;
             snapshot.palace[slot] = palace;
             if (palace !== 0) palaceSources |= bit;
         }
     }
+    scratchLeafPalaceAttack[0] = redPalace;
+    scratchLeafPalaceAttack[1] = blackPalace;
     scratchLeafPalaceSources = palaceSources;
     scratchLeafTotals[2] = redMobility;
     scratchLeafTotals[5] = blackMobility;
