@@ -736,6 +736,7 @@ const filterLegalMoves = (fromSq, color, destSquares, destCount, wasInCheck, che
 const sortMovePriorityScratch = [];
 const sortMoveScoreScratch = [];
 const captureSortScoreScratch = [];
+const captureOrderKeyScratch = new Int32Array(32 * 17);
 
 // 未将军：吃子、killer、history。被将：吃子先于走将。
 const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
@@ -3727,7 +3728,8 @@ const transpositionTable = new TranspositionTable();
 
 // 叶评估缓存（完整形势分）：定长直接映射，完整 key 校验避免槽位冲突误命中。
 // generation 让每次搜索的 clear 保持 O(1)，也避免 Map 满载后的批量 delete。
-const EVAL_CACHE_SIZE = 1 << 20;
+// 吃子顺序已与是否命中无关，表的大小只影响速度：2^14..2^17 实测持平，再大会因 cache miss 变慢。
+const EVAL_CACHE_SIZE = 1 << 16;
 const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
 const evalCacheKeys = new Int32Array(EVAL_CACHE_SIZE);
 const evalCacheValues = new Int32Array(EVAL_CACHE_SIZE);
@@ -4142,8 +4144,37 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
             moves, slotToSquare[slot], slotCodes[slot], pieceState
         );
     }
+    // 这条路径只在评估缓存命中、没有叶关系可用时走。把结果排成
+    // emitCapturesFromLeafRelations 的产出顺序（被吃子槽位升序，再攻击子槽位升序），
+    // 之后的稳定排序就给出同一个吃子顺序，搜索树不再取决于评估缓存是否命中。
+    const count = scratchMoveCount;
+    if (count > 1) {
+        const squareToSlot = pieceState.squareToSlot;
+        const keys = captureOrderKeyScratch;
+        const scores = captureSortScoreScratch;
+        for (let i = 0; i < count; i++) {
+            const move = moves[i];
+            keys[i] = (squareToSlot[move & MOVE_TO_MASK] << 5) | squareToSlot[move >>> 7];
+        }
+        for (let i = 1; i < count; i++) {
+            const key = keys[i];
+            if (keys[i - 1] < key) continue;
+            const move = moves[i];
+            const score = scores[i];
+            let j = i - 1;
+            while (j >= 0 && keys[j] > key) {
+                keys[j + 1] = keys[j];
+                moves[j + 1] = moves[j];
+                scores[j + 1] = scores[j];
+                j--;
+            }
+            keys[j + 1] = key;
+            moves[j + 1] = move;
+            scores[j + 1] = score;
+        }
+    }
     if (searchProfile) perfStats.captureGenMs += performance.now() - __t0;
-    return scratchMoveCount;
+    return count;
 };
 
 // 叶关系 attackBySlot 直接展开吃子；外层扫描顺序与 generateQuiescenceMoves 一致。
