@@ -7,14 +7,15 @@ export const TT_SMALL_SIZE = 1 << 21; // 2097152
 export const TT_FLAG_EXACT = 0;
 export const TT_FLAG_LOWER = 1;
 export const TT_FLAG_UPPER = 2;
-// word0: key16:0-15 | gen:16-23 | flag:24-25 | keyHigh:26 | depth:27-31
+// word0: check:0-15 | gen:16-23 | flag:24-25 | check bit 16:26 | depth:27-31
 // word1: value18:0-17 | move:18-31
-// 索引已用 key 低 22 位；key16 只存高 16 位，校验强度与原先满 32 位 key 相同。
-const TT_W0_KEY_MASK = 0xFFFF;
+// 下标取 key（主 Zobrist 哈希 + 行棋方）的低位；槽内的 17 位校验取自另一个独立的哈希。
+// 两者不重叠：2^22 的表合计 39 位，不同局面撞进同一槽且通过校验的概率是 2^-17。
+const TT_W0_CHECK_MASK = 0x0400FFFF;
+const ttCheckBits = (check) => (check & 0xFFFF) | ((check << 10) & 0x04000000);
 const TT_W0_GEN_SHIFT = 16;
 const TT_W0_GEN_CLEAR = 0xFF00FFFF;
 export const TT_W0_FLAG_SHIFT = 24;
-const TT_W0_KEYHIGH = 0x04000000;
 export const TT_W0_DEPTH_SHIFT = 27;
 const TT_W1_VALUE_MASK = 0x3FFFF;
 export const TT_W1_MOVE_SHIFT = 18;
@@ -74,24 +75,21 @@ export class TranspositionTable {
         return true;
     }
 
-    _writeSlot(base, key16, gen, flagCode, keyHigh, depth, value, move) {
+    _writeSlot(base, checkBits, gen, flagCode, depth, value, move) {
         const d = depth > TT_DEPTH_MAX ? TT_DEPTH_MAX : (depth < 0 ? 0 : depth);
         let v = value | 0;
         if (v > TT_VALUE_MAX) v = TT_VALUE_MAX;
         else if (v < TT_VALUE_MIN) v = TT_VALUE_MIN;
-        this.data[base] = key16
+        this.data[base] = checkBits
             | (gen << TT_W0_GEN_SHIFT)
             | (flagCode << TT_W0_FLAG_SHIFT)
-            | (keyHigh ? TT_W0_KEYHIGH : 0)
             | (d << TT_W0_DEPTH_SHIFT);
         this.data[base + 1] = (v & TT_W1_VALUE_MASK) | ((move & TT_W1_MOVE_MASK) << TT_W1_MOVE_SHIFT);
     }
 
-    store(key, depth, value, flag, bestMove = null) {
-        const keyLow = key >>> 0;
-        const key16 = keyLow >>> 16;
-        const keyHigh = key < 0;
-        const base = (keyLow & this.mask) << 1;
+    store(key, check, depth, value, flag, bestMove = null) {
+        const checkBits = ttCheckBits(check);
+        const base = ((key >>> 0) & this.mask) << 1;
         const word0 = this.data[base];
         const gen = this.generation;
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
@@ -101,8 +99,7 @@ export class TranspositionTable {
         const flagCode = flag;
         const move = bestMove || 0;
 
-        if (live && (word0 & TT_W0_KEY_MASK) === key16 &&
-            !!(word0 & TT_W0_KEYHIGH) === keyHigh) {
+        if (live && (word0 & TT_W0_CHECK_MASK) === checkBits) {
             if (collectSearchMetrics) this.stats.updatedStores++;
             const slotDepth = word0 >>> TT_W0_DEPTH_SHIFT;
             // 更深 exact 不被更浅 bound 覆盖
@@ -114,7 +111,7 @@ export class TranspositionTable {
                 this.data[base] = (word0 & TT_W0_GEN_CLEAR) | (gen << TT_W0_GEN_SHIFT);
                 return;
             }
-            this._writeSlot(base, key16, gen, flagCode, keyHigh, depth, value, move);
+            this._writeSlot(base, checkBits, gen, flagCode, depth, value, move);
             if (collectSearchMetrics) this.stats.stores++;
             return;
         }
@@ -139,22 +136,20 @@ export class TranspositionTable {
             this.occupiedApprox++;
         }
 
-        this._writeSlot(base, key16, gen, flagCode, keyHigh, depth, value, move);
+        this._writeSlot(base, checkBits, gen, flagCode, depth, value, move);
         if (collectSearchMetrics) this.stats.stores++;
     }
 
     // 返回 packed 槽位基址；miss 为 -1。保持纯数值返回，避免热路径写共享对象。
-    retrieve(key) {
-        const keyLow = key >>> 0;
-        const base = (keyLow & this.mask) << 1;
+    retrieve(key, check) {
+        const base = ((key >>> 0) & this.mask) << 1;
         const word0 = this.data[base];
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
         const age = this.retainedGenerations === 0
             ? (slotGen === this.generation ? 0 : 0xffffffff)
             : (slotGen === 0 ? 0xffffffff : ((this.generation - slotGen) >>> 0));
         if (age > this.retainedGenerations ||
-            (word0 & TT_W0_KEY_MASK) !== (keyLow >>> 16) ||
-            !!(word0 & TT_W0_KEYHIGH) !== (key < 0)) {
+            (word0 & TT_W0_CHECK_MASK) !== ttCheckBits(check)) {
             if (collectSearchMetrics) this.stats.misses++;
             return -1;
         }

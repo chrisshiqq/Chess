@@ -204,9 +204,8 @@ const SEARCH_MATERIAL_VALUES = {
 
 const searchMaterialTable = (gameStage) => SEARCH_MATERIAL_VALUES[gameStage] || SEARCH_MATERIAL_VALUES.mid;
 
-// Independent 32-bit verifier for the eval cache. The primary Zobrist hash is
-// also used by TT; a second incrementally maintained hash prevents a primary
-// collision from returning another board's static evaluation.
+// 独立于主 Zobrist 的第二个 32 位哈希，随走子增量维护。评估缓存和置换表都拿它做校验：
+// 主哈希只决定落在哪个槽，槽里存的是这个哈希的若干位，主哈希相撞的两个局面不会被当成同一个。
 const EVAL_VERIFY_HASH_BY_CODE = Array.from({ length: 16 }, () => new Int32Array(REL_SQUARES));
 (() => {
     let seed = 0x6d2b79f5;
@@ -4472,7 +4471,7 @@ const alphaBeta = (
     }
 
     const ttKey = makeSearchTTKey(currentPlayer, boardHash);
-    const ttBase = transpositionTable.retrieve(ttKey);
+    const ttBase = transpositionTable.retrieve(ttKey, stagedPieceState.evalVerificationHash);
     let ttMove = null;
     if (ttBase >= 0) {
         const ttData = transpositionTable.data;
@@ -4749,7 +4748,7 @@ const alphaBeta = (
     if (bestEval <= originalAlpha) flag = TT_FLAG_UPPER;
     else if (bestEval >= originalBeta) flag = TT_FLAG_LOWER;
     else flag = TT_FLAG_EXACT;
-    transpositionTable.store(ttKey, d, bestEval, flag, bestMove);
+    transpositionTable.store(ttKey, stagedPieceState.evalVerificationHash, d, bestEval, flag, bestMove);
     return bestEval;
 };
 
@@ -4765,7 +4764,9 @@ const appendPvFromTt = (sequence, turn, boardHash, maxPly) => {
   let hash = boardHash;
   const plyLimit = Math.max(0, maxPly | 0);
   for (let ply = 0; ply < plyLimit; ply++) {
-    const ttBase = transpositionTable.retrieve(zobristHasher.ttKeyFromHash(hash, currentTurn));
+    const ttBase = transpositionTable.retrieve(
+      zobristHasher.ttKeyFromHash(hash, currentTurn), state.evalVerificationHash
+    );
     const move = ttBase >= 0 ? ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT : 0;
     if (!move) break;
     const from = move >>> 7;
@@ -4817,7 +4818,7 @@ const searchPlayRootMove = (scores, index, depth, alpha, side, hash, inCheck) =>
 };
 
 const readExactRootScore = (ttKey, remaining, alpha) => {
-  const base = transpositionTable.retrieve(ttKey);
+  const base = transpositionTable.retrieve(ttKey, activeSearchPieceState.evalVerificationHash);
   if (base < 0) return null;
   const data = transpositionTable.data;
   const word0 = data[base];
@@ -5076,7 +5077,7 @@ const searchBestMove = (
 
   for (let currentDepth = 1; currentDepth <= maxDepth; currentDepth++) {
     // 浅层最佳着 + TT 着排到最前，供本层 PVS 第一着全窗使用
-    const ttBase = transpositionTable.retrieve(rootTTKey);
+    const ttBase = transpositionTable.retrieve(rootTTKey, rootPieceState.evalVerificationHash);
     const ttMove = ttBase >= 0 ? (ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT) || null : null;
     const prevBest = rootMoves[0];
     sortRootSearchMoves(rootMoves, ttMove, rootInCheck, rootScores);
@@ -5131,6 +5132,7 @@ const searchBestMove = (
     // 把本层最佳着写入 TT，供更深一层根排序
     transpositionTable.store(
       rootTTKey,
+      rootPieceState.evalVerificationHash,
       currentDepth,
       rootScores[0],
       TT_FLAG_EXACT,
