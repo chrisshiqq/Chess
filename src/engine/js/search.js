@@ -222,6 +222,20 @@ const EVAL_VERIFY_HASH_BY_CODE = Array.from({ length: 16 }, () => new Int32Array
     }
 })();
 
+// 走子要用的两项按 [棋子码, 格] 交错放在一张表里：下标 (code << 8) | (sq << 1) 是校验哈希，
+// 下一项是带符号的位置分（红正黑负）。每个 (子, 格) 只落在一条 cache line 上，
+// 也不必先取"某个棋子码的那张表"。棋子码 0 的那一行全是 0。
+const SEARCH_PIECE_SQUARE = new Int32Array(16 << 8);
+for (let code = 1; code < 16; code++) {
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const index = (code << 8) | (sq << 1);
+        SEARCH_PIECE_SQUARE[index] = EVAL_VERIFY_HASH_BY_CODE[code][sq];
+        SEARCH_PIECE_SQUARE[index + 1] = code < 8
+            ? SEARCH_POSITION_VALUES[code][sq]
+            : -SEARCH_POSITION_VALUES[code][sq];
+    }
+}
+
 const createEmptySearchPieceState = () => ({
     board: null,
     squareToSlot: new Int8Array(REL_SQUARES),
@@ -360,27 +374,21 @@ const makeSearchMove = (state, fromSq, toSq, moverCode, capturedCode) => {
     state.rowOccupancy[fromR] ^= 1 << fromC;
     state.colOccupancy[fromC] ^= 1 << fromR;
     moverRowOccupancy[fromR] ^= 1 << fromC;
-    const moverVerify = EVAL_VERIFY_HASH_BY_CODE[moverCode];
-    const moverPosition = SEARCH_POSITION_VALUES[moverCode];
-    state.evalVerificationHash ^= moverVerify[fromSq] ^ moverVerify[toSq];
-    const moverPositionDelta = moverPosition[toSq] - moverPosition[fromSq];
-    if (moverIsRed) state.netPosition += moverPositionDelta;
-    else state.netPosition -= moverPositionDelta;
+    const moverFrom = (moverCode << 8) | (fromSq << 1);
+    const moverTo = (moverCode << 8) | (toSq << 1);
+    state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[moverFrom] ^ SEARCH_PIECE_SQUARE[moverTo];
+    state.netPosition += SEARCH_PIECE_SQUARE[moverTo + 1] - SEARCH_PIECE_SQUARE[moverFrom + 1];
     if (capturedSlot >= 0) {
         const capturedIsRed = capturedCode < 8;
         const capturedBit = 1 << capturedSlot;
         if (capturedIsRed) state.redAliveMask = (state.redAliveMask & ~capturedBit) >>> 0;
         else state.blackAliveMask = (state.blackAliveMask & ~capturedBit) >>> 0;
-        state.evalVerificationHash ^= EVAL_VERIFY_HASH_BY_CODE[capturedCode][toSq];
+        const capturedAt = (capturedCode << 8) | (toSq << 1);
+        state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
+        state.netPosition -= SEARCH_PIECE_SQUARE[capturedAt + 1];
         const capturedMaterial = state.materialValues[capturedCode & 7];
-        const capturedPosition = SEARCH_POSITION_VALUES[capturedCode][toSq];
-        if (capturedIsRed) {
-            state.netMaterial -= capturedMaterial;
-            state.netPosition -= capturedPosition;
-        } else {
-            state.netMaterial += capturedMaterial;
-            state.netPosition += capturedPosition;
-        }
+        if (capturedIsRed) state.netMaterial -= capturedMaterial;
+        else state.netMaterial += capturedMaterial;
         if ((capturedCode & 7) === 1) {
             if (capturedIsRed) state.redGeneralSq = -1;
             else state.blackGeneralSq = -1;
@@ -419,27 +427,21 @@ const unmakeSearchMove = (
     state.rowOccupancy[fromR] ^= 1 << fromC;
     state.colOccupancy[fromC] ^= 1 << fromR;
     moverRowOccupancy[fromR] ^= 1 << fromC;
-    const moverVerify = EVAL_VERIFY_HASH_BY_CODE[moverCode];
-    const moverPosition = SEARCH_POSITION_VALUES[moverCode];
-    state.evalVerificationHash ^= moverVerify[fromSq] ^ moverVerify[toSq];
-    const moverPositionDelta = moverPosition[fromSq] - moverPosition[toSq];
-    if (moverIsRed) state.netPosition += moverPositionDelta;
-    else state.netPosition -= moverPositionDelta;
+    const moverFrom = (moverCode << 8) | (fromSq << 1);
+    const moverTo = (moverCode << 8) | (toSq << 1);
+    state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[moverFrom] ^ SEARCH_PIECE_SQUARE[moverTo];
+    state.netPosition += SEARCH_PIECE_SQUARE[moverFrom + 1] - SEARCH_PIECE_SQUARE[moverTo + 1];
     if (capturedSlot >= 0) {
         const capturedIsRed = capturedCode < 8;
         const capturedBit = 1 << capturedSlot;
         if (capturedIsRed) state.redAliveMask = (state.redAliveMask | capturedBit) >>> 0;
         else state.blackAliveMask = (state.blackAliveMask | capturedBit) >>> 0;
-        state.evalVerificationHash ^= EVAL_VERIFY_HASH_BY_CODE[capturedCode][toSq];
+        const capturedAt = (capturedCode << 8) | (toSq << 1);
+        state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
+        state.netPosition += SEARCH_PIECE_SQUARE[capturedAt + 1];
         const capturedMaterial = state.materialValues[capturedCode & 7];
-        const capturedPosition = SEARCH_POSITION_VALUES[capturedCode][toSq];
-        if (capturedIsRed) {
-            state.netMaterial += capturedMaterial;
-            state.netPosition += capturedPosition;
-        } else {
-            state.netMaterial -= capturedMaterial;
-            state.netPosition -= capturedPosition;
-        }
+        if (capturedIsRed) state.netMaterial += capturedMaterial;
+        else state.netMaterial -= capturedMaterial;
         state.squareToSlot[toSq] = capturedSlot;
         state.squareCodes[toSq] = capturedCode;
         if ((capturedCode & 7) === 1) {
@@ -735,10 +737,11 @@ const filterLegalMoves = (fromSq, color, destSquares, destCount, wasInCheck, che
     return validMoves;
 };
 
-const sortMovePriorityScratch = [];
-const sortMoveScoreScratch = [];
-const captureSortScoreScratch = [];
-const captureOrderKeyScratch = new Int32Array(32 * 17);
+const sortMovePriorityScratch = new Int8Array(MOVE_LIST_CAPACITY);
+// 分数 = 历史分（本身就存在 Int32Array 里）加上至多十几万的吃子/杀手加分，Int32 放得下。
+const sortMoveScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
+const captureSortScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
+const captureOrderKeyScratch = new Int32Array(MOVE_LIST_CAPACITY);
 
 // 未将军：吃子、killer、history。被将：吃子先于走将。
 const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
@@ -3611,6 +3614,16 @@ const getGameStage = () => 'early';
 
 // 实例化ZobristHasher
 const zobristHasher = new ZobristHasher();
+// 同一批 Zobrist 键按 (棋子码 << 7) | 格 重排：算子局面哈希时不用先查编码转换表再乘 14；
+// 棋子码 0 的那一行全是 0，没有吃子时照样异或，省掉一个分支。
+const ZOBRIST_BY_PIECE_SQUARE = new Int32Array(16 << 7);
+for (let code = 1; code < 16; code++) {
+    if (SEARCH_CODE_TO_ZOBRIST[code] < 0) continue;
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        ZOBRIST_BY_PIECE_SQUARE[(code << 7) | sq] =
+            zobristHasher.hashTableFlat[sq * 14 + SEARCH_CODE_TO_ZOBRIST[code]];
+    }
+}
 
 
 // bench / profile 用。对弈默认不采集。
@@ -3807,9 +3820,9 @@ for (let depth = 1; depth <= LMR_TABLE_DEPTH_MAX; depth++) {
 const playStagedMoveBuffers = [];
 
 // 搜索启发：杀棋表 + 历史启发（每次 getBestMove 重置）
-let killerMoves = [];
-let historyTable = null;
+const killerMoves = [];
 const HISTORY_TABLE_SIZE = REL_SQUARES << 7;
+const historyTable = new Int32Array(HISTORY_TABLE_SIZE);
 
 const resetSearchHeuristics = (maxDepth) => {
     const need = Math.max(2, (maxDepth | 0) + 2);
@@ -3822,11 +3835,7 @@ const resetSearchHeuristics = (maxDepth) => {
         killerMoves[i][0] = null;
         killerMoves[i][1] = null;
     }
-    if (!historyTable || historyTable.length !== HISTORY_TABLE_SIZE) {
-        historyTable = new Int32Array(HISTORY_TABLE_SIZE);
-    } else {
-        historyTable.fill(0);
-    }
+    historyTable.fill(0);
 };
 
 const storeKillerMove = (depth, move) => {
@@ -3855,15 +3864,9 @@ const makeSearchTTKey = (currentPlayer, boardHash) =>
 
 // 走子后的子节点局面哈希（仅增量模式有意义；须在 make 前保存 movingPiece）
 const childBoardHash = (boardHash, from, to, moverCode, capturedCode) => {
-    let newHash = boardHash;
-    const hashTableFlat = zobristHasher.hashTableFlat;
-    const movingIdx = SEARCH_CODE_TO_ZOBRIST[moverCode];
-    newHash ^= hashTableFlat[from * 14 + movingIdx];
-    newHash ^= hashTableFlat[to * 14 + movingIdx];
-    if (capturedCode) {
-        newHash ^= hashTableFlat[to * 14 + SEARCH_CODE_TO_ZOBRIST[capturedCode]];
-    }
-    return newHash;
+    const mover = moverCode << 7;
+    return boardHash ^ ZOBRIST_BY_PIECE_SQUARE[mover | from] ^ ZOBRIST_BY_PIECE_SQUARE[mover | to] ^
+        ZOBRIST_BY_PIECE_SQUARE[(capturedCode << 7) | to];
 };
 
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 activeSearchPieceState 已绑定 board）
@@ -3882,8 +3885,8 @@ const evaluateLeaf = (pieceState) => {
     const leafPalaceAttack = scratchLeafPalaceAttack;
     const blackPalaceAttack = leafPalaceAttack[1];
     const redPalaceAttack = leafPalaceAttack[0];
-    let redThreat = 0;
-    let blackThreat = 0;
+    // 攻击方一定是目标的对方，净威胁按目标颜色记号即可，不必再去读攻击方的棋子码。
+    let netThreat = 0;
     const threatStart = searchProfile ? performance.now() : 0;
     let attackedTargets = scratchLeafAttackedTargetMask >>> 0;
     while (attackedTargets !== 0) {
@@ -3892,7 +3895,6 @@ const evaluateLeaf = (pieceState) => {
         attackedTargets ^= targetBit;
         const attackers = attackBySlot[targetSlot] >>> 0;
         const firstBit = attackers & -attackers;
-        const attackerIndex = 31 - Math.clz32(firstBit);
         const targetCode = stateCodes[targetSlot];
         let threatValue = 0;
         if ((targetCode & 7) === 1) {
@@ -3903,7 +3905,8 @@ const evaluateLeaf = (pieceState) => {
             if (guards === 0) {
                 threatValue = targetValue;
             } else if (attackers === (firstBit >>> 0)) {
-                const seeScore = targetValue - materialValues[stateCodes[attackerIndex] & 7];
+                const seeScore = targetValue -
+                    materialValues[stateCodes[31 - Math.clz32(firstBit)] & 7];
                 if (seeScore > 0) threatValue = seeScore >> 1;
             } else {
                 const seeScore = calculateStaticExchangeScore(
@@ -3912,8 +3915,8 @@ const evaluateLeaf = (pieceState) => {
                 if (seeScore > 0) threatValue = seeScore >> 1;
             }
         }
-        if (stateCodes[attackerIndex] < 8) redThreat += threatValue;
-        else blackThreat += threatValue;
+        if (targetCode < 8) netThreat -= threatValue;
+        else netThreat += threatValue;
     }
     if (searchProfile) perfStats.leafTacticalMs += performance.now() - threatStart;
 
@@ -3965,13 +3968,13 @@ const evaluateLeaf = (pieceState) => {
     let netTotal;
     if (leafUnityWeights) {
         netTotal = pieceState.netMaterial + pieceState.netPosition +
-            (redThreat - blackThreat) + (redSafety - blackSafety) +
+            netThreat + (redSafety - blackSafety) +
             (scratchLeafTotals[2] - scratchLeafTotals[5]);
     } else {
         netTotal =
             pieceState.netMaterial * leafWMaterial +
             pieceState.netPosition * leafWPosition +
-            (redThreat - blackThreat) * leafWThreat +
+            netThreat * leafWThreat +
             (redSafety - blackSafety) * leafWSafety +
             (scratchLeafTotals[2] - scratchLeafTotals[5]) * leafWMobility;
     }
@@ -4635,7 +4638,30 @@ const alphaBeta = (
         }
 
         let value;
-        if (!canLmr && !pvsEligible) {
+        if (d === 1 && !canLmr) {
+            // 子节点剩余深度为 0，alphaBeta 对它只做转发：这里直接进静搜，每个静搜根少一层调用。
+            if (collectSearchMetrics) perfStats.alphaBetaCalls++;
+            if (!pvsEligible) {
+                value = quiescence(
+                    alpha, beta, nextPlayer, SEARCH_QUIESCENCE_DEPTH, nextHash, 0, childInCheck
+                );
+            } else {
+                if (collectSearchMetrics) perfStats.pvsAttempts++;
+                value = quiescence(
+                    maximizing ? alpha : beta - NULL_WINDOW, maximizing ? alpha + NULL_WINDOW : beta,
+                    nextPlayer, SEARCH_QUIESCENCE_DEPTH, nextHash, 0, childInCheck
+                );
+                if (maximizing ? value > alpha : value < beta) {
+                    if (collectSearchMetrics) {
+                        perfStats.pvsReSearches++;
+                        perfStats.alphaBetaCalls++;
+                    }
+                    value = quiescence(
+                        alpha, beta, nextPlayer, SEARCH_QUIESCENCE_DEPTH, nextHash, 0, childInCheck
+                    );
+                }
+            }
+        } else if (!canLmr && !pvsEligible) {
             value = alphaBeta(
                 d - 1, alpha, beta, nextPlayer,
                 searchDepth, nextHash, true, childInCheck
