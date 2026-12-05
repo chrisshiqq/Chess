@@ -1,4 +1,4 @@
-/* eslint-disable no-restricted-globals */
+﻿/* eslint-disable no-restricted-globals */
 
 import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
@@ -2475,27 +2475,51 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                 mobilityValue = RANK_MOBILITY[rankKey] + FILE_MOBILITY[fileKey];
                 const t0 = RANK_FIRST_HIGH[rankKey];
                 if (t0 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t0;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t1 = RANK_FIRST_LOW[rankKey];
                 if (t1 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t1;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t2 = FILE_FIRST_HIGH[fileKey];
                 if (t2 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t2 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t3 = FILE_FIRST_LOW[fileKey];
                 if (t3 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t3 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 if (isRed ? r >= 7 : r <= 2) {
                     const rankControl = RANK_ROOK_CONTROL[rankKey];
@@ -2545,27 +2569,51 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                 mobilityValue = RANK_MOBILITY[rankKey] + FILE_MOBILITY[fileKey];
                 const t0 = RANK_SECOND_HIGH[rankKey];
                 if (t0 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t0;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t1 = RANK_SECOND_LOW[rankKey];
                 if (t1 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t1;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t2 = FILE_SECOND_HIGH[fileKey];
                 if (t2 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t2 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t3 = FILE_SECOND_LOW[fileKey];
                 if (t3 !== 255) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t3 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 if (isRed ? r >= 7 : r <= 2) {
                     const rankControl = RANK_CANNON_CONTROL[rankKey];
@@ -2669,8 +2717,8 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const pieceCode = slotCodes[slot];
         const pieceType = pieceCode & 7;
         const isRed = pieceCode < 8;
-        const colorIdx = pieceCode >>> 3;
-        const attackTargetBit = colorIdx + 1;
+        const colorIdx = isRed ? 0 : 1;
+        const attackTargetBit = isRed ? 1 : 2;
         let mobilityValue = 0;
         let palace = 0;
 
@@ -2813,27 +2861,51 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                 mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
                 const t0 = rankLine & 15;
                 if (t0 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t0;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t1 = (rankLine >>> 4) & 15;
                 if (t1 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t1;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t2 = fileLine & 15;
                 if (t2 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t2 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t3 = (fileLine >>> 4) & 15;
                 if (t3 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t3 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 if (isRed ? r >= 7 : r <= 2) {
                     const rankControl = rankLine >>> 12;
@@ -2881,27 +2953,51 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                 mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
                 const t0 = rankLine & 15;
                 if (t0 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t0, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t0;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t1 = (rankLine >>> 4) & 15;
                 if (t1 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        r * 9 + t1, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = r * 9 + t1;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t2 = fileLine & 15;
                 if (t2 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t2 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t2 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 const t3 = (fileLine >>> 4) & 15;
                 if (t3 !== LINE_NO_TARGET) {
-                    attackedTargetMask |= applyOccupiedSliderHit(
-                        t3 * 9 + c, isRed, bit, squareCodes, squareToSlot, attackBySlot, guardBySlot
-                    );
+                    const _tsq = t3 * 9 + c;
+                    const _tc = squareCodes[_tsq];
+                    const _ts = squareToSlot[_tsq];
+                    if ((_tc < 8) !== isRed) {
+                        attackBySlot[_ts] |= bit;
+                        attackedTargetMask |= 1 << _ts;
+                    } else if ((_tc & 7) !== 1) {
+                        guardBySlot[_ts] |= bit;
+                    }
                 }
                 if (isRed ? r >= 7 : r <= 2) {
                     const rankControl = rankLine >>> 12;
@@ -3154,62 +3250,6 @@ const takeLowestSeeMaterial = (counts, materialByType) => {
     return bestValue;
 };
 
-const hasAnySeeMaterial = (counts) => {
-    for (let type = 1; type < counts.length; type++) {
-        if (counts[type] !== 0) return true;
-    }
-    return false;
-};
-
-// mask 路径 SEE：按棋子类别计数，按材料值消费。
-const calculateStaticExchangeScoreFromMasks = (attackedPiece, piecesInfo, attackMask, guardMask) => {
-    const attackerCounts = seeAttackerTypeCounts;
-    const guardCounts = seeGuardTypeCounts;
-    attackerCounts.fill(0);
-    guardCounts.fill(0);
-    seeMaterialByType.fill(0);
-    const sq = attackedPiece.sq == null
-        ? attackedPiece.r * 9 + attackedPiece.c
-        : attackedPiece.sq;
-    let am = attackMask[sq] >>> 0;
-    while (am !== 0) {
-        const bit = am & -am;
-        const info = piecesInfo[31 - Math.clz32(bit)];
-        const type = info.pieceCode & 7;
-        attackerCounts[type]++;
-        seeMaterialByType[type] = info.materialValue;
-        am ^= bit;
-    }
-    let gm = guardMask[sq] >>> 0;
-    while (gm !== 0) {
-        const bit = gm & -gm;
-        const info = piecesInfo[31 - Math.clz32(bit)];
-        const type = info.pieceCode & 7;
-        guardCounts[type]++;
-        seeMaterialByType[type] = info.materialValue;
-        gm ^= bit;
-    }
-
-    let exchangeScore = 0;
-    let isFirstExchange = true;
-    const targetValue = attackedPiece.materialValue;
-
-    while (true) {
-        const attackerValue = takeLowestSeeMaterial(attackerCounts, seeMaterialByType);
-        const guardValue = takeLowestSeeMaterial(guardCounts, seeMaterialByType);
-        if (attackerValue === Infinity || guardValue === Infinity) break;
-        if (isFirstExchange) {
-            exchangeScore += targetValue;
-            isFirstExchange = false;
-        }
-        exchangeScore -= attackerValue;
-        if (hasAnySeeMaterial(attackerCounts)) {
-            exchangeScore += guardValue;
-        }
-    }
-    return exchangeScore;
-};
-
 const calculateStaticExchangeScore = (
     targetValue, attackBits, guardBits, slotCodes, materialValues
 ) => {
@@ -3218,11 +3258,13 @@ const calculateStaticExchangeScore = (
     attackerCounts.fill(0);
     guardCounts.fill(0);
 
+    let totalAttackers = 0;
     let mask = attackBits >>> 0;
     while (mask !== 0) {
         const bit = mask & -mask;
         attackerCounts[slotCodes[31 - Math.clz32(bit)] & 7]++;
         mask ^= bit;
+        totalAttackers++;
     }
     mask = guardBits >>> 0;
     while (mask !== 0) {
@@ -3231,18 +3273,15 @@ const calculateStaticExchangeScore = (
         mask ^= bit;
     }
 
-    let exchangeScore = 0;
-    let isFirstExchange = true;
+    let exchangeScore = targetValue;
     while (true) {
         const attackerValue = takeLowestSeeMaterial(attackerCounts, materialValues);
+        if (attackerValue === Infinity) break;
+        totalAttackers--;
         const guardValue = takeLowestSeeMaterial(guardCounts, materialValues);
-        if (attackerValue === Infinity || guardValue === Infinity) break;
-        if (isFirstExchange) {
-            exchangeScore += targetValue;
-            isFirstExchange = false;
-        }
+        if (guardValue === Infinity) break;
         exchangeScore -= attackerValue;
-        if (hasAnySeeMaterial(attackerCounts)) exchangeScore += guardValue;
+        if (totalAttackers > 0) exchangeScore += guardValue;
     }
     return exchangeScore;
 };
@@ -5193,7 +5232,7 @@ export {
   SOLDIER_DEST,
   activePieceStateFor,
   activeSearchPieceState,
-  calculateStaticExchangeScoreFromMasks,
+  calculateStaticExchangeScore,
   collectCheckersFromState,
   collectPinnedGuardSlots,
   colorToSide,

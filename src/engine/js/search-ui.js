@@ -16,7 +16,7 @@ import {
     SOLDIER_DEST,
     activePieceStateFor,
     activeSearchPieceState,
-    calculateStaticExchangeScoreFromMasks,
+    calculateStaticExchangeScore,
     collectCheckersFromState,
     collectPinnedGuardSlots,
     colorToSide,
@@ -92,8 +92,15 @@ const makeEmptyControllerGrid = () =>
     Array(10).fill(null).map(() => Array(9).fill(null).map(() => []));
 
 const scratchPieceAtSq = new Array(REL_SQUARES);
+const scratchSlotToInfo = new Int32Array(32);
 const clearPieceAtSq = () => {
     for (let i = 0; i < REL_SQUARES; i++) scratchPieceAtSq[i] = null;
+};
+const buildSlotToInfo = (piecesInfo) => {
+    scratchSlotToInfo.fill(-1);
+    for (let i = 0; i < piecesInfo.length; i++) {
+        scratchSlotToInfo[piecesInfo[i].slot] = i;
+    }
 };
 
 const scratchRelCtx = {
@@ -119,6 +126,7 @@ const collectUiPiecesInfo = (gameStage) => {
             r: SQ_ROW[sq],
             c: SQ_COL[sq],
             sq,
+            slot,
             pieceIndex: piecesInfo.length,
             materialValue: materialValues[code & 7],
             positionValue: SEARCH_POSITION_VALUES[code][sq],
@@ -312,7 +320,7 @@ const applyPinnedGuardFilterToRelations = (board, piecesInfo, boardInfo) => {
             let keep = 0;
             while (gm !== 0) {
                 const bit = gm & -gm;
-                const info = piecesInfo[31 - Math.clz32(bit)];
+                const info = piecesInfo[scratchSlotToInfo[31 - Math.clz32(bit)]];
                 const guardSlot = squareToSlot[info.r * 9 + info.c];
                 if (guardSlot < 0 || (pinnedSlots & (1 << guardSlot)) === 0 ||
                     pinnedCanGuardSquare(guardSlot, sq)) {
@@ -338,6 +346,7 @@ const calculatePieceRelations = (board, piecesInfo, boardInfo) => {
         if (info.pieceIndex == null) info.pieceIndex = i;
         scratchPieceAtSq[info.r * 9 + info.c] = info;
     }
+    buildSlotToInfo(piecesInfo);
 
     const relCtx = scratchRelCtx;
     relCtx.attackMask = boardInfo.attackMask;
@@ -348,7 +357,7 @@ const calculatePieceRelations = (board, piecesInfo, boardInfo) => {
 
     for (let i = 0; i < piecesInfo.length; i++) {
         const info = piecesInfo[i];
-        relCtx.pieceIndex = info.pieceIndex;
+        relCtx.pieceIndex = info.slot;
         if ((info.pieceCode & 7) === 6) {
             fillCannonRelations(squareCodes, info, scratchPieceAtSq, relCtx);
         } else {
@@ -414,7 +423,7 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
         const sq = attackedPiece.r * 9 + attackedPiece.c;
         const am = attackMask[sq];
         if (am === 0) continue;
-        const firstAttacker = piecesInfo[lowestSetBitIndex(am)];
+        const firstAttacker = piecesInfo[scratchSlotToInfo[lowestSetBitIndex(am)]];
         const hasGuard = guardMask[sq] !== 0;
 
         if ((attackedPiece.pieceCode & 7) === 1) {
@@ -423,7 +432,7 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
                 while (m !== 0) {
                     const bit = m & -m;
                     boardInfo.checks.push({
-                        attacker: piecesInfo[31 - Math.clz32(bit)],
+                        attacker: piecesInfo[scratchSlotToInfo[31 - Math.clz32(bit)]],
                         target: attackedPiece,
                         isCheck: true
                     });
@@ -441,7 +450,7 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
                     let m = am >>> 0;
                     while (m !== 0) {
                         const bit = m & -m;
-                        const info = piecesInfo[31 - Math.clz32(bit)];
+                        const info = piecesInfo[scratchSlotToInfo[31 - Math.clz32(bit)]];
                         if (!canCaptureSeen.has(info)) {
                             canCaptureSeen.add(info);
                             boardInfo.canCapture.push(info);
@@ -453,8 +462,13 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
                 }
             }
         } else {
-            const sseScore = calculateStaticExchangeScoreFromMasks(
-                attackedPiece, piecesInfo, attackMask, guardMask
+            const pieceState = activeSearchPieceState;
+            const sseScore = calculateStaticExchangeScore(
+                attackedPiece.materialValue,
+                attackMask[sq] >>> 0,
+                guardMask[sq] >>> 0,
+                pieceState.squareCodes,
+                pieceState.materialValues
             );
             if (sseScore > 0) {
                 firstAttacker.threatValue += sseScore >> 1;
