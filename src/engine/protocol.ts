@@ -23,6 +23,7 @@ export interface SearchOptions {
   lmrMaxReduction?: number;
   nmpMinDepth?: number;
   nmpReduction?: number;
+  iterativeDepthLimit?: number;
   ttMaxAge?: number;
 }
 

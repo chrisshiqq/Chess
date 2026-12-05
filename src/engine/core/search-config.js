@@ -5,6 +5,7 @@ export let searchLmrMinMove = 5;
 export let searchLmrMaxReduction = 2;
 export let searchNmpMinDepth = 3;
 export let searchNmpReduction = 2;
+export let searchIterativeDepthLimit = 12;
 
 /** @type {(info: Record<string, unknown>) => void} */
 export const noopSearchProgress = () => {};
@@ -17,6 +18,7 @@ export const searchContext = {
     lmrMaxReduction: searchLmrMaxReduction,
     nmpMinDepth: searchNmpMinDepth,
     nmpReduction: searchNmpReduction,
+    iterativeDepthLimit: searchIterativeDepthLimit,
     ttMaxAge: 1,
     ttReuseScope: 'default',
     ttSearchPly: 0,
@@ -32,6 +34,7 @@ export const configureSearch = ({
     lmrMaxReduction = 2,
     nmpMinDepth = 3,
     nmpReduction = 2,
+    iterativeDepthLimit = 12,
     ttMaxAge = 1,
     ttReuseScope = 'default',
     ply = 0,
@@ -44,6 +47,7 @@ export const configureSearch = ({
     searchLmrMaxReduction = Math.max(1, lmrMaxReduction | 0);
     searchNmpMinDepth = Math.max(2, nmpMinDepth | 0);
     searchNmpReduction = Math.max(1, nmpReduction | 0);
+    searchIterativeDepthLimit = Math.max(1, iterativeDepthLimit | 0);
     searchContext.profile = searchProfile;
     searchContext.collectMetrics = collectSearchMetrics;
     searchContext.lmrMinDepth = searchLmrMinDepth;
@@ -51,6 +55,7 @@ export const configureSearch = ({
     searchContext.lmrMaxReduction = searchLmrMaxReduction;
     searchContext.nmpMinDepth = searchNmpMinDepth;
     searchContext.nmpReduction = searchNmpReduction;
+    searchContext.iterativeDepthLimit = searchIterativeDepthLimit;
     searchContext.ttMaxAge = Math.max(1, ttMaxAge | 0);
     searchContext.ttReuseScope = ttReuseScope == null ? null : String(ttReuseScope);
     searchContext.ttSearchPly = Math.max(0, ply | 0);

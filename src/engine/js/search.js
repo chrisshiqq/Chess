@@ -3277,19 +3277,11 @@ class ZobristHasher {
         this.evalInitiatorKeys[1] = Math.floor(seededRandom() * MAX_SAFE);
     }
 
-    evalCacheKeyFromHash(boardHash) {
-        return boardHash ^ this.evalInitiatorKeys[activeSearchInitiator];
-    }
-
     /**
      * 数值 TT key：把行棋方编码进最低位，避免 `hash ^ sideKey` 在 JS ToInt32
      * 下产生跨红黑碰撞（那会使 TT 误命中并改变搜索树/棋力）。
      * 等价于旧字符串 key `${hash}:${side}` 的区分能力。
      */
-    ttKeyFromHash(boardHash, side) {
-        const h = boardHash | 0; // ^= 链结果已是 Int32
-        return h * 2 + side;
-    }
 
     /**
      * Compute hash for a board position
@@ -3858,9 +3850,6 @@ const hasNullMoveMaterial = (pieceState, color) => {
     return (aliveMask & pieceState.nullMoveMaterialMask) !== 0;
 };
 
-const makeSearchTTKey = (currentPlayer, boardHash) =>
-    zobristHasher.ttKeyFromHash(boardHash, currentPlayer);
-
 // 走子后的子节点局面哈希（仅增量模式有意义；须在 make 前保存 movingPiece）
 const childBoardHash = (boardHash, from, to, moverCode, capturedCode) => {
     const mover = moverCode << 7;
@@ -3989,7 +3978,7 @@ const evaluateLeaf = (pieceState) => {
 
 // 搜索用净分：完整形势评估（关系/威胁/安全/机动），仅跳过终局着法枚举；带 Zobrist 缓存
 const staticSearchEval = (boardHash, state) => {
-    const cacheKey = zobristHasher.evalCacheKeyFromHash(boardHash);
+    const cacheKey = boardHash ^ zobristHasher.evalInitiatorKeys[activeSearchInitiator];
     const verificationKey = state.evalVerificationHash;
     const combinedKey = cacheKey ^ verificationKey;
     const cacheSlot = (cacheKey >>> 0) & EVAL_CACHE_MASK;
@@ -4470,7 +4459,7 @@ const alphaBeta = (
         );
     }
 
-    const ttKey = makeSearchTTKey(currentPlayer, boardHash);
+    const ttKey = (boardHash | 0) * 2 + currentPlayer;
     const ttBase = transpositionTable.retrieve(ttKey, stagedPieceState.evalVerificationHash);
     let ttMove = null;
     if (ttBase >= 0) {
@@ -4765,7 +4754,7 @@ const appendPvFromTt = (sequence, turn, boardHash, maxPly) => {
   const plyLimit = Math.max(0, maxPly | 0);
   for (let ply = 0; ply < plyLimit; ply++) {
     const ttBase = transpositionTable.retrieve(
-      zobristHasher.ttKeyFromHash(hash, currentTurn), state.evalVerificationHash
+      ((hash | 0) * 2 + currentTurn), state.evalVerificationHash
     );
     const move = ttBase >= 0 ? ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT : 0;
     if (!move) break;
@@ -4835,7 +4824,7 @@ const createAnalysisRootMoveSearcher = (sequences, exactRootLimit) => (
   if (index === 0 || alpha === -SEARCH_INF || (exactRootLimit > 0 && index >= exactRootLimit)) {
     alpha = searchPlayRootMove(scores, index, depth, alpha, side, hash, inCheck);
   } else {
-    const ttKey = makeSearchTTKey(side, hash);
+    const ttKey = (hash | 0) * 2 + side;
     let score = readExactRootScore(ttKey, remaining, alpha);
     if (score == null) {
       const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, true, inCheck);
@@ -5062,7 +5051,7 @@ const searchBestMove = (
   const nextSide = side ^ 1;
   // 根局面哈希只算一次；增量模式整棵搜索树由此派生
   const rootHash = zobristHasher.hashFromSquareCodes(rootPieceState.squareCodes);
-  const rootTTKey = zobristHasher.ttKeyFromHash(rootHash, side);
+  const rootTTKey = (rootHash | 0) * 2 + side;
   const ttData = transpositionTable.data;
 
   let completedDepth = 0;
@@ -5075,7 +5064,8 @@ const searchBestMove = (
   unmakeTreeMove = unmakeIncrementalTreeMove;
   searchLeafRelations = calculateIncrementalLeafRelations;
 
-  for (let currentDepth = 1; currentDepth <= maxDepth; currentDepth++) {
+  const iterativeDepthLimit = Math.max(maxDepth, searchContext.iterativeDepthLimit | 0);
+  for (let currentDepth = 1; currentDepth <= iterativeDepthLimit; currentDepth++) {
     // 浅层最佳着 + TT 着排到最前，供本层 PVS 第一着全窗使用
     const ttBase = transpositionTable.retrieve(rootTTKey, rootPieceState.evalVerificationHash);
     const ttMove = ttBase >= 0 ? (ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT) || null : null;
@@ -5138,6 +5128,8 @@ const searchBestMove = (
       TT_FLAG_EXACT,
       rootMoves[0]
     );
+
+    if (currentDepth >= maxDepth) break;
 
   }
 
