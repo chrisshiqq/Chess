@@ -3884,6 +3884,11 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
     const displayLastMove = isReplaying 
         ? (replayIndex > 0 ? moveHistory[replayIndex - 1] : null)
         : (moveHistory.length > 0 ? moveHistory[moveHistory.length - 1] : null);
+    const navigationMove = isPreviewing && selectedAnalysisMove !== null && analysisPreviewIndex >= 0
+        ? analysisMoves[selectedAnalysisMove]?.moveSequence[analysisPreviewIndex] ?? null
+        : isReplaying
+            ? displayLastMove
+            : null;
 
     const capturedInfo = useMemo(() => getCapturedPieces(displayBoard), [displayBoard]);
     const isFlipped = playerColor === 'black';
@@ -4282,7 +4287,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                         selectedPos={selectedPos}
                         validMoves={isSetupMode ? emptyValidMoves : validMoves}
                         turn={currentTurn}
-                        lastMove={isSetupMode ? null : displayLastMove}
+                        lastMove={isSetupMode || isReplaying || isPreviewing ? null : displayLastMove}
                         hintMove={hintMove}
                         flip={isFlipped}
                         isSetupMode={isSetupMode}
@@ -4299,7 +4304,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                         pieceEval={selectedPieceEval}
                         isCheck={checkAlert}
                         hiddenBestMove={isSetupMode ? null : hiddenBestMove}
-                        analysisBestMove={isSetupMode ? null : analysisBestMove}
+                        analysisBestMove={isSetupMode ? null : isReplaying || isPreviewing ? navigationMove : analysisBestMove}
                     />
 
                     {isSetupMode && (

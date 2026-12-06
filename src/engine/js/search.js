@@ -4112,8 +4112,60 @@ const quiescence = (
     return bestEval;
 };
 
+const ANALYSIS_PV_CACHE_SIZE = 1 << 12;
+
+class AnalysisPv {
+    constructor(stride) {
+        this.stride = stride;
+        this.moves = new Uint16Array(stride * stride);
+        this.lengths = new Uint32Array(stride);
+        this.entries = new Float64Array(ANALYSIS_PV_CACHE_SIZE * 6);
+        this.cachedMoves = new Uint16Array(ANALYSIS_PV_CACHE_SIZE * stride);
+    }
+
+    prepend(depth, move) {
+        const offset = depth * this.stride;
+        const childOffset = offset - this.stride;
+        const length = this.lengths[depth - 1];
+        this.moves[offset] = move;
+        for (let i = 0; i < length; i++) this.moves[offset + 1 + i] = this.moves[childOffset + i];
+        this.lengths[depth] = length + 1;
+    }
+
+    read(key, check, depth, score, flag, move) {
+        const slot = (key + check) & (ANALYSIS_PV_CACHE_SIZE - 1);
+        const entry = slot * 6;
+        const source = slot * this.stride;
+        const data = this.entries;
+        if (data[entry] !== depth || data[entry + 1] !== key ||
+            data[entry + 2] !== check || data[entry + 3] !== score ||
+            data[entry + 4] !== flag || this.cachedMoves[source] !== move) return false;
+        const target = depth * this.stride;
+        const length = data[entry + 5];
+        for (let i = 0; i < length; i++) this.moves[target + i] = this.cachedMoves[source + i];
+        this.lengths[depth] = length;
+        return true;
+    }
+
+    store(key, check, depth, score, flag) {
+        const slot = (key + check) & (ANALYSIS_PV_CACHE_SIZE - 1);
+        const entry = slot * 6;
+        const target = slot * this.stride;
+        const source = depth * this.stride;
+        const data = this.entries;
+        const length = this.lengths[depth];
+        data[entry] = depth;
+        data[entry + 1] = key;
+        data[entry + 2] = check;
+        data[entry + 3] = score;
+        data[entry + 4] = flag;
+        data[entry + 5] = length;
+        for (let i = 0; i < length; i++) this.cachedMoves[target + i] = this.moves[source + i];
+    }
+}
+
 const alphaBeta = (
-    d, alpha, beta, currentPlayer, searchDepth, boardHash, allowNull, knownInCheck
+    d, alpha, beta, currentPlayer, searchDepth, boardHash, allowNull, knownInCheck, pv
 ) => {
     const maximizing = currentPlayer === activeSearchInitiator;
     const originalAlpha = alpha;
@@ -4122,6 +4174,7 @@ const alphaBeta = (
     if (collectSearchMetrics) perfStats.alphaBetaCalls++;
 
     const stagedPieceState = activeSearchPieceState;
+    if (pv) pv.lengths[d] = 0;
 
     if (d === 0) {
         return quiescence(
@@ -4138,12 +4191,16 @@ const alphaBeta = (
         const ttWord0 = ttData[ttBase];
         const ttWord1 = ttData[ttBase + 1];
         ttMove = (ttWord1 >>> TT_W1_MOVE_SHIFT) || null;
-        if ((ttWord0 >>> TT_W0_DEPTH_SHIFT) >= d) {
+        const ttDepth = ttWord0 >>> TT_W0_DEPTH_SHIFT;
+        if (ttDepth >= d) {
             const ttFlag = (ttWord0 >>> TT_W0_FLAG_SHIFT) & 3;
             const ttValue = (ttWord1 << 14) >> 14;
-            if (ttFlag === TT_FLAG_EXACT) return ttValue;
-            if (ttFlag === TT_FLAG_LOWER && ttValue >= beta) return ttValue;
-            if (ttFlag === TT_FLAG_UPPER && ttValue <= alpha) return ttValue;
+            const cutoff = ttFlag === TT_FLAG_EXACT ||
+                (ttFlag === TT_FLAG_LOWER && ttValue >= beta) ||
+                (ttFlag === TT_FLAG_UPPER && ttValue <= alpha);
+            if (cutoff && (!pv || (ttDepth === d && pv.read(
+                ttKey, stagedPieceState.evalVerificationHash, d, ttValue, ttFlag, ttMove
+            )))) return ttValue;
         }
     }
 
@@ -4184,7 +4241,7 @@ const alphaBeta = (
     const nextPlayer = currentPlayer ^ 1;
 
     // 非 PV 空窗节点采用空步裁剪。空步不改变棋盘与哈希，只切换行棋方。
-        const canNmp = allowNull &&
+        const canNmp = allowNull && !pv &&
         !knownInCheck &&
         d >= searchNmpMinDepth &&
         (beta - alpha) <= NULL_WINDOW &&
@@ -4297,6 +4354,7 @@ const alphaBeta = (
         }
 
         let value;
+        let childRecorded = d === 1;
         if (d === 1 && !canLmr) {
             // 子节点剩余深度为 0，alphaBeta 对它只做转发：这里直接进静搜，每个静搜根少一层调用。
             if (collectSearchMetrics) perfStats.alphaBetaCalls++;
@@ -4323,8 +4381,9 @@ const alphaBeta = (
         } else if (!canLmr && !pvsEligible) {
             value = alphaBeta(
                 d - 1, alpha, beta, nextPlayer,
-                searchDepth, nextHash, true, childInCheck
+                searchDepth, nextHash, true, childInCheck, pv
             );
+            childRecorded = true;
         } else {
             const nullAlpha = maximizing ? alpha : beta - NULL_WINDOW;
             const nullBeta = maximizing ? alpha + NULL_WINDOW : beta;
@@ -4353,22 +4412,32 @@ const alphaBeta = (
                         if (collectSearchMetrics) perfStats.pvsReSearches++;
                         value = alphaBeta(
                             d - 1, alpha, beta, nextPlayer,
-                            searchDepth, nextHash, true, childInCheck
+                            searchDepth, nextHash, true, childInCheck, pv
                         );
+                        childRecorded = true;
                     }
                 } else {
                     value = alphaBeta(
                         d - 1, alpha, beta, nextPlayer,
-                        searchDepth, nextHash, true, childInCheck
+                        searchDepth, nextHash, true, childInCheck, pv
                     );
+                    childRecorded = true;
                 }
             } else if (improves) {
                 if (collectSearchMetrics) perfStats.pvsReSearches++;
                 value = alphaBeta(
                     d - 1, alpha, beta, nextPlayer,
-                    searchDepth, nextHash, true, childInCheck
+                    searchDepth, nextHash, true, childInCheck, pv
                 );
+                childRecorded = true;
             }
+        }
+        // A reduced or null-window probe can improve the recorded line even
+        // when it fails against the inherited window.
+        if (pv && !childRecorded && (maximizing ? value > bestEval : value < bestEval)) {
+            value = alphaBeta(
+                d - 1, alpha, beta, nextPlayer, searchDepth, nextHash, true, childInCheck, pv
+            );
         }
         unmakeTreeMove(
             stagedPieceState, fromSq, toSq, undoMoverSlot, undoCapturedSlot,
@@ -4379,12 +4448,14 @@ const alphaBeta = (
             if (value > bestEval) {
                 bestEval = value;
                 bestMove = move;
+                if (pv) pv.prepend(d, move);
             }
             alpha = Math.max(alpha, value);
         } else {
             if (value < bestEval) {
                 bestEval = value;
                 bestMove = move;
+                if (pv) pv.prepend(d, move);
             }
             beta = Math.min(beta, value);
         }
@@ -4409,54 +4480,10 @@ const alphaBeta = (
     else if (bestEval >= originalBeta) flag = TT_FLAG_LOWER;
     else flag = TT_FLAG_EXACT;
     transpositionTable.store(ttKey, stagedPieceState.evalVerificationHash, d, bestEval, flag, bestMove);
+    if (pv) pv.store(ttKey, stagedPieceState.evalVerificationHash, d, bestEval, flag);
     return bestEval;
 };
 
-
-// 从子节点沿 TT bestMove 追加 PV；直接复用根 PV 数组，并用追加段逆序还原走子。
-const scratchPvUndo = [];
-const appendPvFromTt = (sequence, turn, boardHash, maxPly) => {
-  const state = activeSearchPieceState;
-  const ttData = transpositionTable.data;
-  const undo = scratchPvUndo;
-  undo.length = 0;
-  let currentTurn = turn;
-  let hash = boardHash;
-  const plyLimit = Math.max(0, maxPly | 0);
-  for (let ply = 0; ply < plyLimit; ply++) {
-    const ttBase = transpositionTable.retrieve(
-      ((hash | 0) * 2 + currentTurn), state.evalVerificationHash
-    );
-    const move = ttBase >= 0 ? ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT : 0;
-    if (!move) break;
-    const from = move >>> 7;
-    const to = move & MOVE_TO_MASK;
-    const moverCode = state.squareCodes[from];
-    const capturedCode = state.squareCodes[to];
-    if (!moverCode || ((moverCode < 8) !== (currentTurn === SIDE_RED))) break;
-    makeSearchMove(state, from, to, moverCode, capturedCode);
-    const undoMoverSlot = scratchSearchUndoMoverSlot;
-    const undoCapturedSlot = scratchSearchUndoCapturedSlot;
-    if (moveReceivesCheck(state, currentTurn, from, to, true, null)) {
-      unmakeSearchMove(
-        state, from, to, undoMoverSlot, undoCapturedSlot,
-        moverCode, capturedCode
-      );
-      break;
-    }
-    sequence.push(move);
-    undo.push(
-      from, to, undoMoverSlot, undoCapturedSlot, moverCode, capturedCode
-    );
-    hash = childBoardHash(hash, from, to, moverCode, capturedCode);
-    currentTurn ^= 1;
-  }
-  for (let i = undo.length - 6; i >= 0; i -= 6) {
-    unmakeSearchMove(
-      state, undo[i], undo[i + 1], undo[i + 2], undo[i + 3], undo[i + 4], undo[i + 5]
-    );
-  }
-};
 
 const scratchRootCheckInfo = createCheckInfo();
 
@@ -4477,46 +4504,41 @@ const searchPlayRootMove = (scores, index, depth, alpha, side, hash, inCheck) =>
   return alpha;
 };
 
-const readExactRootScore = (ttKey, remaining, alpha) => {
-  const base = transpositionTable.retrieve(ttKey, activeSearchPieceState.evalVerificationHash);
-  if (base < 0) return null;
-  const data = transpositionTable.data;
-  const word0 = data[base];
-  if (((word0 >>> TT_W0_FLAG_SHIFT) & 3) !== TT_FLAG_EXACT ||
-      (word0 >>> TT_W0_DEPTH_SHIFT) < remaining) return null;
-  const score = (data[base + 1] << 14) >> 14;
-  return score <= alpha ? score : null;
-};
-
-const createAnalysisRootMoveSearcher = (sequences, exactRootLimit) => (
-  scores, index, depth, alpha, side, hash, inCheck, move
-) => {
-  const remaining = depth - 1;
-  if (index === 0 || alpha === -SEARCH_INF || (exactRootLimit > 0 && index >= exactRootLimit)) {
-    alpha = searchPlayRootMove(scores, index, depth, alpha, side, hash, inCheck);
-  } else {
-    const ttKey = (hash | 0) * 2 + side;
-    let score = readExactRootScore(ttKey, remaining, alpha);
-    if (score == null) {
-      const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, true, inCheck);
-      if (probe > alpha) {
-        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, true, inCheck);
-      } else {
-        score = readExactRootScore(ttKey, remaining, alpha);
-        if (score == null) {
-          score = alphaBeta(remaining, -SEARCH_INF, alpha + NULL_WINDOW, side, depth, hash, true, inCheck);
-          // Tight windows can disagree with the probe when NMP or TT cutoffs are involved.
-          if (score > alpha) score = probe;
-        }
+const createAnalysisRootMoveSearcher = (sequences, exactRootLimit) => {
+  let pv;
+  return (scores, index, depth, alpha, side, hash, inCheck, move) => {
+    pv ??= new AnalysisPv(depth);
+    const remaining = depth - 1;
+    let score;
+    if (index === 0 || alpha === -SEARCH_INF) {
+      score = alphaBeta(remaining, -SEARCH_INF, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+      scores[index] = score;
+    } else if (exactRootLimit > 0 && index >= exactRootLimit) {
+      score = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, false, inCheck, pv);
+      if (score > alpha) {
+        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+        scores[index] = score;
+      } else if (scores[index] > alpha) {
+        scores[index] = alpha - 1;
       }
+    } else {
+      const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, true, inCheck);
+      score = probe;
+      if (probe <= alpha) {
+        score = alphaBeta(remaining, -SEARCH_INF, alpha + NULL_WINDOW, side, depth, hash, false, inCheck, pv);
+      }
+      if (score > alpha) {
+        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+      }
+      scores[index] = score;
     }
-    scores[index] = score;
-    alpha = Math.max(alpha, score);
-  }
-  const sequence = [move];
-  appendPvFromTt(sequence, side, hash, remaining);
-  sequences.set(move, sequence);
-  return alpha;
+
+    const sequence = [move];
+    const offset = remaining * depth;
+    for (let i = 0; i < pv.lengths[remaining]; i++) sequence.push(pv.moves[offset + i]);
+    sequences.set(move, sequence);
+    return Math.max(alpha, score);
+  };
 };
 
 const sortAnalysisRootTies = (moves, scores, sequences) => {

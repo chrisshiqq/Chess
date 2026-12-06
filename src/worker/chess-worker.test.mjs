@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInitialSearchBoard } from '../engine/js/piece-code.js';
+import { getValidMoves } from '../engine/js/search-ui.js';
 import { handleWorkerRequest } from './chess-worker.ts';
 
 const request = (message) => new Promise((resolve, reject) => {
@@ -13,10 +14,10 @@ const request = (message) => new Promise((resolve, reject) => {
   });
 });
 
-const search = (board, exactRootScores, { depth = 2, ply = 0 } = {}) => new Promise((resolve, reject) => {
+const search = (board, exactRootScores, { depth = 2, ply = 0, exactRootLimit } = {}) => new Promise((resolve, reject) => {
   handleWorkerRequest({
     type: 'SEARCH',
-    payload: { board, turn: 'red', depth, ply, gameId: 1, openingBookEnabled: false, exactRootScores }
+    payload: { board, turn: 'red', depth, ply, gameId: 1, openingBookEnabled: false, exactRootScores, exactRootLimit }
   }, (response) => {
     if (response.type === 'WORKER_ERROR') reject(new Error(response.error));
     if (response.type === 'SEARCH_COMPLETE') resolve(response.payload);
@@ -53,6 +54,30 @@ test('red search completes after the reported cannon and advisor check cycle', a
   assert.equal(result.completedDepth, 11);
   assert.notEqual(result.bestMove, null);
   assert.ok(result.allMovesWithScores.some(({ move }) => move === result.bestMove));
+});
+
+test('d10 analysis returns complete legal variations for the opening position', async () => {
+  const board = createInitialSearchBoard();
+  const result = await search(board, true, { depth: 10, exactRootLimit: 20 });
+  assert.equal(result.completedDepth, 10);
+  assert.equal(result.allMovesWithScores.length, 44);
+  for (const { move, moveSequence } of result.allMovesWithScores) {
+    assert.equal(moveSequence.length, 10);
+    assert.equal(moveSequence[0], move);
+    const position = board.map(row => row.slice());
+    for (const [ply, encoded] of moveSequence.entries()) {
+      const from = encoded >>> 7;
+      const to = encoded & 127;
+      const fromRow = Math.floor(from / 9), fromCol = from % 9;
+      const toRow = Math.floor(to / 9), toCol = to % 9;
+      const mover = position[fromRow][fromCol];
+      assert.ok(mover);
+      assert.equal(mover >= 8, ply % 2 === 1);
+      assert.ok(getValidMoves(position, { r: fromRow, c: fromCol }).includes(to));
+      position[toRow][toCol] = mover;
+      position[fromRow][fromCol] = 0;
+    }
+  }
 });
 
 test('setup inspection handles a side without a general', async () => {
