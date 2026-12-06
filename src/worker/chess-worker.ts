@@ -35,12 +35,9 @@ import {
   isValidPlacement
 } from '../engine/js/search-ui.js';
 
-import {
-  createSearchEngine,
-  searchContext,
-  VALUE_WEIGHTS,
-  setValueWeights
-} from '../engine/core/index.js';
+import { createSearchEngine } from '../engine/core/search-engine.js';
+import { searchContext } from '../engine/core/search-config.js';
+import { VALUE_WEIGHTS, setValueWeights } from '../engine/core/evaluation-config.js';
 import { logPerfStats, openingBook, snapshotPerfStats } from '../engine/js/search.js';
 
 type Emit = (message: WorkerResponse) => void;

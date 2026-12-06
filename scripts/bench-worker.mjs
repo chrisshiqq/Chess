@@ -1,6 +1,6 @@
 import { parentPort } from 'node:worker_threads';
 import { performance, PerformanceObserver } from 'node:perf_hooks';
-import { createSearchEngine } from '../src/engine/core/index.js';
+import { createSearchEngine } from '../src/engine/core/search-engine.js';
 
 console.log = () => {};
 const searchEngine = createSearchEngine();
