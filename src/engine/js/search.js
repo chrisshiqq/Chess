@@ -716,7 +716,10 @@ const sortMoveScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
 const captureSortScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
 const captureOrderKeyScratch = new Int32Array(MOVE_LIST_CAPACITY);
 
-// 未将军：吃子、killer、history。被将：吃子先于走将。
+// 未将军：吃子(MVV-LVA, pri=2)、killer quiet(pri=2)、history。被将：吃子(pri=2)、走将(pri=3)。
+// 同一 priority 组内按 score 降序；killer 加分(8000/7000)远大于吃子(MVV-LVA 最大~1440)，
+// 所以无论 inCheck 值如何，killer 稳定排在吃子前。
+// 注意 quiescence 被将场景 (killers=null) 传 inCheck=false — 让 history score 能影响走将排序。
 const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
     const pieceState = activeSearchPieceState;
     const squareCodes = pieceState.squareCodes;
@@ -734,18 +737,13 @@ const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
         if (ttMove === move) {
             priority = -1;
             score = 1000000;
-        } else if (inCheck) {
-            const moverCode = squareCodes[fromSq];
-            const pieceValue = materialValues[moverCode & 7];
-            if (hasTarget) {
-                priority = 2;
-                score = materialValues[targetCode & 7] * 16 - pieceValue;
-            } else if ((moverCode & 7) === 1) {
-                priority = 3;
-                score = pieceValue;
-            }
-        } else if (hasTarget) {
+        } else if (inCheck && !hasTarget && (squareCodes[fromSq] & 7) === 1) {
+            // 走将解将
             priority = 3;
+            score = materialValues[squareCodes[fromSq] & 7];
+        } else if (hasTarget) {
+            // 吃子统一 pri=2，和 killer 同组；killer 加分(8000/7000)远大于吃子(MVV-LVA 最大~1440)，稳定排在吃子前
+            priority = 2;
             score = materialValues[targetCode & 7] * 16 -
                 materialValues[squareCodes[fromSq] & 7];
         }
