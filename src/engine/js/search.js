@@ -1766,6 +1766,40 @@ const matchesStagedPrefix = (moves, start, move) =>
     (start > 1 && moves[1] === move) ||
     (start > 2 && moves[2] === move);
 
+// 检查点上有吃子的棋子和之后变脏的棋子，才可能在当前局面吃子。
+const captureSourceMask = (state, isRed) => {
+    const alive = isRed ? state.redAliveMask : state.blackAliveMask;
+    if (leafPly < 0 || leafPly >= leafFrameAtPly.length) return alive;
+    const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
+    return alive & (leafDirtySlots[leafPly] | frame.captureSources);
+};
+
+const captureScanSlots = new Uint8Array(32);
+const captureScanKeys = new Uint8Array(32);
+const blackScanOrder = Uint8Array.from(SQ_ROW, (r, sq) => (ROWS - 1 - r) * COLS + SQ_COL[sq]);
+
+// 同分吃子按原棋盘扫描顺序搜索：红方从小行号开始，黑方从大行号开始，均按列升序。
+const collectCaptureSlotsInScanOrder = (state, isRed) => {
+    let candidates = captureSourceMask(state, isRed);
+    let n = 0;
+    while (candidates) {
+        const bit = candidates & -candidates;
+        candidates ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        const sq = state.slotToSquare[slot];
+        const key = isRed ? sq : blackScanOrder[sq];
+        let i = n++;
+        while (i > 0 && captureScanKeys[i - 1] > key) {
+            captureScanKeys[i] = captureScanKeys[i - 1];
+            captureScanSlots[i] = captureScanSlots[i - 1];
+            i--;
+        }
+        captureScanKeys[i] = key;
+        captureScanSlots[i] = slot;
+    }
+    return n;
+};
+
 const appendGeneratedStagedMoves = (
     moves, start, currentPlayer, pieceState, capturesOnly, quietsOnly
 ) => {
@@ -1773,11 +1807,15 @@ const appendGeneratedStagedMoves = (
     const slotToSquare = pieceState.slotToSquare;
     const squareCodes = pieceState.squareCodes;
     const materialValues = pieceState.materialValues;
-    const n = collectOwnSlotsInScanOrder(pieceState, currentPlayer === SIDE_RED);
     scratchMoveCount = start;
+    const isRed = currentPlayer === SIDE_RED;
+    const slots = capturesOnly ? captureScanSlots : scratchOwnScanSlots;
+    const n = capturesOnly
+        ? collectCaptureSlotsInScanOrder(pieceState, isRed)
+        : collectOwnSlotsInScanOrder(pieceState, isRed);
     if (start === 0) {
         for (let i = 0; i < n; i++) {
-            const slot = scratchOwnScanSlots[i];
+            const slot = slots[i];
             const pieceStart = scratchMoveCount;
             const pieceCode = slotCodes[slot];
             appendSearchPseudoMovesForPiece(
@@ -1801,7 +1839,7 @@ const appendGeneratedStagedMoves = (
     const special1 = start > 1 ? moves[1] : -1;
     const special2 = start > 2 ? moves[2] : -1;
     for (let i = 0; i < n; i++) {
-        const slot = scratchOwnScanSlots[i];
+        const slot = slots[i];
         const pieceStart = scratchMoveCount;
         const pieceCode = slotCodes[slot];
         appendSearchPseudoMovesForPiece(
@@ -2687,6 +2725,10 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
     frame.palaceSources = scratchLeafPalaceSources;
     frame.attacks.set(scratchLeafAttackBySlot);
     frame.guards.set(scratchLeafGuardBySlot); // Pins depend on the final child position.
+    frame.captureSources = 0;
+    for (let slot = 0; slot < state.slotCount; slot++) {
+        frame.captureSources |= frame.attacks[slot];
+    }
     frame.watches.fill(0);
     addLeafWatches(frame, state, leafDestinations, alive);
     leafFrameAtPly[leafPly] = frameIndex;
@@ -2727,13 +2769,16 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     const attacks = frame.attacks;
     const guards = frame.guards;
     let attackedTargets = 0;
+    let captureSources = 0;
     for (let slot = 0; slot < 32; slot++) {
         const attackers = scratchLeafAttackBySlot[slot] | (baseAttacks[slot] & keep);
         attacks[slot] = attackers;
+        captureSources |= attackers;
         if (attackers !== 0) attackedTargets |= 1 << slot;
         guards[slot] = scratchLeafGuardBySlot[slot] | (baseGuards[slot] & keep);
     }
     frame.attackedTargets = attackedTargets >>> 0;
+    frame.captureSources = captureSources;
 
     const baseWatches = base.watches;
     const watches = frame.watches;
@@ -3823,10 +3868,12 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
     const slotCodes = pieceState.slotCodes;
     const slotToSquare = pieceState.slotToSquare;
     const isRed = currentPlayer === SIDE_RED;
-    const n = collectOwnSlotsInScanOrder(pieceState, isRed);
+    let candidates = captureSourceMask(pieceState, isRed);
     scratchMoveCount = 0;
-    for (let i = 0; i < n; i++) {
-        const slot = scratchOwnScanSlots[i];
+    while (candidates) {
+        const bit = candidates & -candidates;
+        candidates ^= bit;
+        const slot = 31 - Math.clz32(bit);
         appendScoredQuiescenceCapturesForPiece(
             moves, slotToSquare[slot], slotCodes[slot], pieceState
         );

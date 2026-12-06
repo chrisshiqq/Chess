@@ -8,6 +8,7 @@ export const createLeafCheckpoint = () => ({
     mobility: new Uint8Array(32),
     alive: 0,
     attackedTargets: 0,
+    captureSources: 0,
     palaceSources: 0,
     redMobility: 0,
     blackMobility: 0
