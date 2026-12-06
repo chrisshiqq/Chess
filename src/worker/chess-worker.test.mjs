@@ -13,10 +13,10 @@ const request = (message) => new Promise((resolve, reject) => {
   });
 });
 
-const search = (board, exactRootScores) => new Promise((resolve, reject) => {
+const search = (board, exactRootScores, { depth = 2, ply = 0 } = {}) => new Promise((resolve, reject) => {
   handleWorkerRequest({
     type: 'SEARCH',
-    payload: { board, turn: 'red', depth: 2, gameId: 1, openingBookEnabled: false, exactRootScores }
+    payload: { board, turn: 'red', depth, ply, gameId: 1, openingBookEnabled: false, exactRootScores }
   }, (response) => {
     if (response.type === 'WORKER_ERROR') reject(new Error(response.error));
     if (response.type === 'SEARCH_COMPLETE') resolve(response.payload);
@@ -34,6 +34,25 @@ test('play omits variations and analysis returns a variation for each root move'
   assert.equal(analysis.bestMoveSequence[0], analysis.bestMove);
   assert.ok(analysis.allMovesWithScores.length > 0);
   assert.ok(analysis.allMovesWithScores.every(({ move, moveSequence }) => moveSequence[0] === move));
+});
+
+test('red search completes after the reported cannon and advisor check cycle', async () => {
+  const board = createInitialSearchBoard();
+  const notation = '炮八进二 炮8平5 炮二平五 炮5进4 仕六进五 炮2平5 帅五平六 车1进1 炮五进四 士4进5';
+  const parsed = await request({
+    type: 'notationToMoves',
+    payload: { notation: notation.split(' '), initialBoard: board, requestId: 'check-cycle' },
+  });
+  assert.equal(parsed.moves.length, 10);
+  for (const { from, to } of parsed.moves) {
+    board[to.r][to.c] = board[from.r][from.c];
+    board[from.r][from.c] = 0;
+  }
+
+  const result = await search(board, false, { depth: 11, ply: parsed.moves.length });
+  assert.equal(result.completedDepth, 11);
+  assert.notEqual(result.bestMove, null);
+  assert.ok(result.allMovesWithScores.some(({ move }) => move === result.bestMove));
 });
 
 test('setup inspection handles a side without a general', async () => {

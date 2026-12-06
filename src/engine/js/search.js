@@ -3831,6 +3831,9 @@ const clearEvalCache = () => {
 
 // 剪枝开关：完整评估下若开局出废棋则先关，保棋力再重标定
 const SEARCH_QUIESCENCE_DEPTH = 2;
+const MAX_QUIESCENCE_PLY = 32;
+const qsPathHashes = new Int32Array(MAX_QUIESCENCE_PLY);
+const qsPathVerificationHashes = new Int32Array(MAX_QUIESCENCE_PLY);
 const NULL_WINDOW = 1;
 const SEARCH_INF = 0x3fffffff;
 // LMR 减深：复刻 (log(d)*log(m)/ln2)|0，热路径不走 Math.log
@@ -4338,6 +4341,22 @@ const quiescence = (
     const maximizing = currentPlayer === activeSearchInitiator;
     const state = activeSearchPieceState;
     if (searchProfile) perfStats.quiescenceCalls++;
+    if (qsDepth <= 0) {
+        // Only checked positions recurse past the capture horizon. Compare
+        // ancestors two plies apart so the side to move also matches.
+        if (qsPly >= MAX_QUIESCENCE_PLY) return 0;
+        const verificationHash = state.evalVerificationHash;
+        for (let ply = qsPly - 2; ply >= SEARCH_QUIESCENCE_DEPTH; ply -= 2) {
+            if (qsPathHashes[ply] === boardHash &&
+                qsPathVerificationHashes[ply] === verificationHash) {
+                // The previous move gave check. Make the AI change its own
+                // repeating check, and score an opponent's cycle as neutral.
+                return maximizing ? 0 : quiescenceMateValue(activeSearchInitiator);
+            }
+        }
+        qsPathHashes[qsPly] = boardHash;
+        qsPathVerificationHashes[qsPly] = verificationHash;
+    }
     let checkInfo = null;
     if (knownInCheck) {
         checkInfo = acquireCheckInfo(qsCheckInfoPool, qsPly);
