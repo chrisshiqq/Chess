@@ -4658,8 +4658,7 @@ const searchBestMove = (
   resetPerfStats();
   snapshotLeafWeights();
   const maxDepth = Math.max(1, depth | 0);
-  const useSmallTt = maxDepth <= 10 && !analysisSequences;
-  transpositionTable.resize(useSmallTt ? TT_SMALL_SIZE : TT_DEFAULT_SIZE);
+  transpositionTable.resize(TT_DEFAULT_SIZE);
   const startTime = Date.now();
   searchContext.reportSearchProgress({
     phase: 'root-eval',
