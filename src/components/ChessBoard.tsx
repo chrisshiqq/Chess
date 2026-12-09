@@ -89,12 +89,12 @@ export const SKINS: Record<Skin, {
     },
 
     'paper-board': {
-        boardBg: "#D8C9A8",
-        containerBg: "#D8C9A8",
-        border: "#8B6B42",
-        grid: "#005AB5",
-        coord: "#005AB5",
-        river: "#005AB5",
+        boardBg: "#eef4fb",
+        containerBg: "#e6eef7",
+        border: "#b79b5e",
+        grid: "#1a3a8f",
+        coord: "#1a3a8f",
+        river: "#1a3a8f",
         texture: "paper"
     },
     'glass-board': {

@@ -149,8 +149,10 @@ export const BoardStaticLayer = React.memo(({
     const gridElements = [];
     const lineWidth = "2";
     const borderWidth = "3";
-    const shadowWidth = "1";
-    const shadowColor = "rgba(0, 0, 0, 0.3)";
+    const isPaper = texture === 'paper';
+    const shadowWidth = isPaper ? "0" : "1";
+    const shadowColor = isPaper ? "rgba(0, 0, 0, 0)" : "rgba(0, 0, 0, 0.3)";
+    const palaceDash = isPaper ? undefined : "5,5";
 
     for (let r = 0; r < 9; r++) {
         if (r === 4) continue;
@@ -192,10 +194,10 @@ export const BoardStaticLayer = React.memo(({
     const br = toBoardSVG(9, 8, flip);
     gridElements.push(<line key="b-left" x1={tl.x} y1={tl.y} x2={bl.x} y2={bl.y} stroke={lineColor} strokeWidth={borderWidth} />);
     gridElements.push(<line key="b-right" x1={tr.x} y1={tr.y} x2={br.x} y2={br.y} stroke={lineColor} strokeWidth={borderWidth} />);
-    gridElements.push(<line key="p-b-1" x1={toBoardSVG(0, 3, flip).x} y1={toBoardSVG(0, 3, flip).y} x2={toBoardSVG(2, 5, flip).x} y2={toBoardSVG(2, 5, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray="5,5" />);
-    gridElements.push(<line key="p-b-2" x1={toBoardSVG(0, 5, flip).x} y1={toBoardSVG(0, 5, flip).y} x2={toBoardSVG(2, 3, flip).x} y2={toBoardSVG(2, 3, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray="5,5" />);
-    gridElements.push(<line key="p-r-1" x1={toBoardSVG(9, 3, flip).x} y1={toBoardSVG(9, 3, flip).y} x2={toBoardSVG(7, 5, flip).x} y2={toBoardSVG(7, 5, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray="5,5" />);
-    gridElements.push(<line key="p-r-2" x1={toBoardSVG(9, 5, flip).x} y1={toBoardSVG(9, 5, flip).y} x2={toBoardSVG(7, 3, flip).x} y2={toBoardSVG(7, 3, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray="5,5" />);
+    gridElements.push(<line key="p-b-1" x1={toBoardSVG(0, 3, flip).x} y1={toBoardSVG(0, 3, flip).y} x2={toBoardSVG(2, 5, flip).x} y2={toBoardSVG(2, 5, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray={palaceDash} />);
+    gridElements.push(<line key="p-b-2" x1={toBoardSVG(0, 5, flip).x} y1={toBoardSVG(0, 5, flip).y} x2={toBoardSVG(2, 3, flip).x} y2={toBoardSVG(2, 3, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray={palaceDash} />);
+    gridElements.push(<line key="p-r-1" x1={toBoardSVG(9, 3, flip).x} y1={toBoardSVG(9, 3, flip).y} x2={toBoardSVG(7, 5, flip).x} y2={toBoardSVG(7, 5, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray={palaceDash} />);
+    gridElements.push(<line key="p-r-2" x1={toBoardSVG(9, 5, flip).x} y1={toBoardSVG(9, 5, flip).y} x2={toBoardSVG(7, 3, flip).x} y2={toBoardSVG(7, 3, flip).y} stroke={lineColor} strokeWidth={borderWidth} strokeDasharray={palaceDash} />);
     gridElements.push(
         ...renderPositionMarkers(2, 1, flip, lineColor),
         ...renderPositionMarkers(2, 7, flip, lineColor),
@@ -270,31 +272,37 @@ export const BoardStaticLayer = React.memo(({
                 )}
                 {texture === 'paper' && (
                     <>
-                        <filter id="paperTexture" x="0%" y="0%" width="100%" height="100%">
-                            <feTurbulence type="fractalNoise" baseFrequency="0.8 0.6" numOctaves="4" seed="100" result="paperNoise" />
-                            <feColorMatrix in="paperNoise" type="matrix" values="0.95 0.8 0.6 0 0 0.9 0.75 0.5 0 0 0.85 0.7 0.4 0 0 0 0 0 1 0" result="paperColor" />
-                            <feComponentTransfer in="paperColor" result="paperContrast">
-                                <feFuncR type="linear" slope="1.2" intercept="0.1" />
-                                <feFuncG type="linear" slope="1.2" intercept="0.1" />
-                                <feFuncB type="linear" slope="1.2" intercept="0.1" />
-                                <feFuncA type="discrete" tableValues="0 0.05 0.08 0.06" />
+                        <radialGradient id="paperWash" cx="46%" cy="38%" r="78%">
+                            <stop offset="0%" stopColor="#ffffff" />
+                            <stop offset="42%" stopColor="#f5faff" />
+                            <stop offset="74%" stopColor="#e9f2fc" />
+                            <stop offset="100%" stopColor="#dce9f6" />
+                        </radialGradient>
+                        <filter id="paperTexture" x="-5%" y="-5%" width="110%" height="110%">
+                            <feTurbulence type="fractalNoise" baseFrequency="0.0045 0.0065" numOctaves="5" seed="23" result="clouds" />
+                            <feColorMatrix in="clouds" type="saturate" values="0" result="cloudGray" />
+                            <feComponentTransfer in="cloudGray" result="cloudTint">
+                                <feFuncR type="linear" slope="0.14" intercept="0.74" />
+                                <feFuncG type="linear" slope="0.13" intercept="0.81" />
+                                <feFuncB type="linear" slope="0.06" intercept="0.95" />
+                                <feFuncA type="linear" slope="0.24" intercept="0" />
                             </feComponentTransfer>
-                            <feTurbulence type="fractalNoise" baseFrequency="0.02 0.01" numOctaves="3" seed="200" result="foldLines" />
-                            <feColorMatrix in="foldLines" type="saturate" values="0" result="foldGray" />
-                            <feComponentTransfer in="foldGray" result="foldContrast">
-                                <feFuncR type="linear" slope="2.0" intercept="-0.5" />
-                                <feFuncG type="linear" slope="2.0" intercept="-0.5" />
-                                <feFuncB type="linear" slope="2.0" intercept="-0.5" />
-                                <feFuncA type="discrete" tableValues="0 0.15 0.2 0.1" />
+                            <feBlend mode="multiply" in="cloudTint" in2="SourceGraphic" result="wash" />
+                            <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="77" result="grain" />
+                            <feColorMatrix in="grain" type="saturate" values="0" result="grainGray" />
+                            <feComponentTransfer in="grainGray" result="grainSoft">
+                                <feFuncA type="linear" slope="0.045" intercept="0" />
                             </feComponentTransfer>
-                            <feBlend mode="multiply" in="paperContrast" in2="SourceGraphic" result="baseLayer" />
-                            <feBlend mode="overlay" in="foldContrast" in2="baseLayer" result="finalTexture" />
-                            <feComposite operator="in" in="finalTexture" in2="SourceGraphic" />
+                            <feBlend mode="multiply" in="grainSoft" in2="wash" result="final" />
+                            <feComposite operator="in" in="final" in2="SourceGraphic" />
                         </filter>
                         <filter id="paperEdge" x="-50%" y="-50%" width="200%" height="200%">
-                            <feGaussianBlur stdDeviation="8" result="blur" />
-                            <feColorMatrix type="matrix" values="0.8 0.6 0.4 0 0 0.7 0.5 0.3 0 0 0.6 0.4 0.2 0 0 0 0 0 0.3 0" result="agedEdge" />
-                            <feComposite operator="over" in="agedEdge" in2="SourceGraphic" />
+                            <feGaussianBlur stdDeviation="6" result="blur" />
+                            <feColorMatrix type="matrix" values="0.8 0.6 0.4 0 0 0.7 0.5 0.3 0 0 0.6 0.4 0.2 0 0 0 0 0 0.14 0" result="warmEdge" />
+                            <feComposite operator="over" in="warmEdge" in2="SourceGraphic" />
+                        </filter>
+                        <filter id="paperBlobBlur" x="-50%" y="-50%" width="200%" height="200%">
+                            <feGaussianBlur stdDeviation="24" />
                         </filter>
                     </>
                 )}
@@ -315,8 +323,8 @@ export const BoardStaticLayer = React.memo(({
                 )}
             </defs>
 
-            <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill={bgColor} fillOpacity="1" filter={texture ? `url(#${texture}Texture)` : undefined} />
-            <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill="url(#spotlight)" opacity="0.8" />
+            <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill={texture === 'paper' ? 'url(#paperWash)' : bgColor} fillOpacity="1" filter={texture ? `url(#${texture}Texture)` : undefined} />
+            <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill="url(#spotlight)" opacity={isPaper ? 0.32 : 0.8} />
 
             {texture === 'glass' && (
                 <>
@@ -337,13 +345,13 @@ export const BoardStaticLayer = React.memo(({
 
             {texture === 'paper' && (
                 <>
-                    <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill="none" stroke="#A68B5B" strokeWidth="15" opacity="0.3" filter="url(#paperEdge)" />
-                    <g opacity="0.15">
-                        <line x1="0" y1={HEIGHT * 0.5} x2={WIDTH} y2={HEIGHT * 0.5} stroke="#8B4513" strokeWidth="3" strokeDasharray="15,8" />
-                        <line x1={WIDTH * 0.5} y1="0" x2={WIDTH * 0.5} y2={HEIGHT} stroke="#8B4513" strokeWidth="2.5" strokeDasharray="12,10" />
-                        <line x1="0" y1="0" x2={WIDTH} y2={HEIGHT} stroke="#A68B5B" strokeWidth="1.8" strokeDasharray="20,15" />
-                        <line x1={WIDTH} y1="0" x2="0" y2={HEIGHT} stroke="#A68B5B" strokeWidth="1.8" strokeDasharray="18,12" />
+                    <g filter="url(#paperBlobBlur)" opacity="0.5">
+                        <ellipse cx={WIDTH * 0.18} cy={HEIGHT * 0.2} rx={WIDTH * 0.26} ry={HEIGHT * 0.16} fill="#cfe0f2" />
+                        <ellipse cx={WIDTH * 0.84} cy={HEIGHT * 0.7} rx={WIDTH * 0.28} ry={HEIGHT * 0.2} fill="#d5e3f2" />
+                        <ellipse cx={WIDTH * 0.6} cy={HEIGHT * 0.06} rx={WIDTH * 0.34} ry={HEIGHT * 0.1} fill="#e6eff9" />
+                        <ellipse cx={WIDTH * 0.35} cy={HEIGHT * 0.9} rx={WIDTH * 0.26} ry={HEIGHT * 0.12} fill="#dbe8f5" />
                     </g>
+                    <rect x="0" y="0" width={WIDTH} height={HEIGHT} fill="none" stroke="#c9b483" strokeWidth="10" opacity="0.12" filter="url(#paperEdge)" />
                 </>
             )}
 
