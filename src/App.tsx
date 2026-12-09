@@ -1,29 +1,12 @@
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { ChessBoard, SKINS } from './components/ChessBoard';
-import { DesktopSetupSupply, GameModeNav, PlayerSidebar, type GameTab } from './components/GameChrome';
-import { 
-    ArrowPathIcon,
-    ArrowsLeftRightIcon, 
-    BarChartIcon,
-    GearIcon, 
-    LightBulbIcon, 
-    PlayIcon, 
-    UndoIcon, 
-    SparklesIcon,
-    SpeakerWaveIcon,
-    ChevronLeftIcon,
-    ChevronRightIcon,
-    FirstPageIcon,
-    LastPageIcon,
-    SaveIcon,
-    LoadIcon,
-    PaletteIcon,
-    SquareIcon,
-    AdjustmentsIcon,
-    BoltIcon
-} from './components/Icons';
-import { FlyingPiece, GameClockProvider } from './AppUI';
+import { BoardStage } from './components/BoardStage';
+import { GameModeNav, PlayerSidebar, type GameTab } from './components/GameChrome';
+import { BlackGameControls, GamePanel, RedGameControls } from './components/GamePanel';
+import { ReplayPanel } from './components/ReplayPanel';
+import { SettingsPanel } from './components/SettingsPanel';
+import { SetupPanel } from './components/SetupPanel';
+import { GameClockProvider } from './components/GameClock';
 import { LobbyScreen, type LocalPlayMode } from './components/LobbyScreen';
 import type { PeerSession } from './net/PeerSession';
 import { generateRoomCode } from './net/roomCode';
@@ -37,23 +20,24 @@ import {
 import ChessWorker from '@chess-worker';
 import { Board, Color, Position, Move, PieceType, Piece, GameStatusResult, CompactBoard } from './domain/types';
 import { decodeAnalysisMoves, decodeBoard, decodeMove, decodeMoves, encodeBoard, previewMove } from './engine/codec';
-import { Skin, DifficultyLevel, PieceMaterial } from './ui/types';
+import type {
+    AiSearchDebugState,
+    AnalysisMoveItem,
+    CoordinateStyle,
+    DepthTime,
+    DifficultyLevel,
+    MoveEvaluation,
+    PieceMaterial,
+    PieceRelations,
+    PlayerEvaluation,
+    SearchBench,
+    SelectedPieceEval,
+    Skin,
+    ValueWeights,
+} from './ui/types';
 
 const ROWS = 10;
 const COLS = 9;
-
-type DepthTime = { depth: number; ms: number };
-
-type SearchBench = {
-    thinkingTime: number;
-    completedDepth?: number;
-    targetDepth?: number;
-    rootMoves?: number;
-    bestPreview?: string;
-    depthTimes?: DepthTime[];
-};
-
-const formatBenchTime = (value?: number) => ((value ?? 0) / 1000).toFixed(2);
 
 const appendDepthTime = (times: DepthTime[] | undefined, depth: number, ms: number): DepthTime[] => {
     const list = times ? times.slice() : [];
@@ -62,6 +46,21 @@ const appendDepthTime = (times: DepthTime[] | undefined, depth: number, ms: numb
     else list.push({ depth, ms });
     return list;
 };
+
+const createZeroPlayerEvaluation = (): PlayerEvaluation => ({
+    total: 0,
+    material: 0,
+    position: 0,
+    safety: 0,
+    mobility: 0,
+    threat: 0,
+});
+
+const createZeroMoveEvaluation = (): MoveEvaluation => ({
+    pre: { red: createZeroPlayerEvaluation(), black: createZeroPlayerEvaluation() },
+    post: { red: createZeroPlayerEvaluation(), black: createZeroPlayerEvaluation() },
+    diff: { red: createZeroPlayerEvaluation(), black: createZeroPlayerEvaluation() },
+});
 
 let workerRequestSequence = 0;
 
@@ -419,28 +418,15 @@ const App: React.FC = () => {
     const [turn, setTurn] = useState<Color>('red');
     const [playerColor, setPlayerColor] = useState<Color>('red');
     const localPlaySideRef = useRef<Color>('red');
-    const [coordinateStyle, setCoordinateStyle] = useState<'chinese' | 'western'>('chinese');
+    const [coordinateStyle, setCoordinateStyle] = useState<CoordinateStyle>('chinese');
     
     const [selectedPos, setSelectedPos] = useState<Position | null>(null);
     const [validMoves, setValidMoves] = useState<Position[]>([]);
     // 棋子关系状态
-    const [pieceRelations, setPieceRelations] = useState<{
-        attack: Position[]; // 当前棋子威胁的敌方棋子位置
-        attackedBy: Position[]; // 威胁当前棋子的敌方棋子位置
-        guard: Position[]; // 当前棋子保护的友方棋子位置
-        guardedBy: Position[]; // 保护当前棋子的友方棋子位置
-        control?: Position[]; // 当前棋子控制的位置
-        controllers?: Position[]; // 控制当前位置的棋子位置
-    }>({ attack: [], attackedBy: [], guard: [], guardedBy: [] });
+    const [pieceRelations, setPieceRelations] = useState<PieceRelations>({ attack: [], attackedBy: [], guard: [], guardedBy: [] });
 
     // 选中棋子的评估值
-    const [selectedPieceEval, setSelectedPieceEval] = useState<{
-        material: number;
-        position: number;
-        mobility: number;
-        threat: number;
-        safety: number;
-    } | null>(null);
+    const [selectedPieceEval, setSelectedPieceEval] = useState<SelectedPieceEval | null>(null);
     
     const [boardHistory, setBoardHistory] = useState<Board[]>([createInitialBoard()]);
     const [moveHistory, setMoveHistory] = useState<Move[]>([]);
@@ -470,11 +456,10 @@ const App: React.FC = () => {
     const [isReplaying, setIsReplaying] = useState<boolean>(false);
     const [replayIndex, setReplayIndex] = useState<number>(0);
     const [replayNotation, setReplayNotation] = useState<string[]>([]);
-    const [analysisMoves, setAnalysisMoves] = useState<Array<{move: Move, score: number, moveSequence: Move[]}>>([]); // 分析结果
+    const [analysisMoves, setAnalysisMoves] = useState<AnalysisMoveItem[]>([]); // 分析结果
     const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false); // 是否正在分析
     const [selectedAnalysisMove, setSelectedAnalysisMove] = useState<number | null>(null); // 选中的分析着法索引
     const [analysisPreviewIndex, setAnalysisPreviewIndex] = useState<number>(-1);
-    const fileInputRef = useRef<HTMLInputElement>(null);
 
     const [isMusicEnabled, setIsMusicEnabled] = useState<boolean>(true); // 默认打开
     const [musicVariant, setMusicVariant] = useState<number>(
@@ -544,25 +529,7 @@ const App: React.FC = () => {
         return materials[Math.floor(Math.random() * materials.length)];
     });
     const [isThinking, setIsThinking] = useState(false);
-    const [showSkinSelector, setShowSkinSelector] = useState(false);
-    const [showMaterialSelector, setShowMaterialSelector] = useState(false);
-    const [aiSearchDebug, setAiSearchDebug] = useState<{
-        active: boolean;
-        gameId: number | null;
-        turn: Color | null;
-        targetDepth: number;
-        completedDepth: number;
-        currentDepth: number;
-        rootMoves: number;
-        phase: string;
-        bestPreview: string;
-        score: number | null;
-        startedAt: number | null;
-        lastProgressAt: number | null;
-        lastEvent: string;
-        postedAt: number | null;
-        depthTimes: DepthTime[];
-    }>({
+    const [aiSearchDebug, setAiSearchDebug] = useState<AiSearchDebugState>({
         active: false,
         gameId: null,
         turn: null,
@@ -593,6 +560,7 @@ const App: React.FC = () => {
     const [playDepth, setPlayDepth] = useState<number>(10);
     const [analysisDepth, setAnalysisDepth] = useState<number>(10);
     const [analysisScale, setAnalysisScale] = useState<number>(20);
+    const [lmrEnabled, setLmrEnabled] = useState<boolean>(true);
     const [lastSearchBench, setLastSearchBench] = useState<SearchBench | null>(null);
     // 隐藏最优着法
     const [hiddenBestMove, setHiddenBestMove] = useState<Move | null>(null);
@@ -621,45 +589,8 @@ const App: React.FC = () => {
         if (!autoTurn || !isAnalysisMode || analysisMoves.length > 0) return;
         setIsAnalysisMode(false);
     }, [turn, redIsAuto, blackIsAuto, isAnalysisMode, analysisMoves.length]);
-    // 修改moveEvaluation状态结构，存储走棋前后的完整分数数据，支持红黑双方
-    interface PlayerEvaluation {
-        total: number;
-        material: number;
-        position: number;
-        safety: number;
-        mobility: number;
-        threat: number;
-    }
-    
-    interface MoveEvaluation {
-        pre: {
-            red: PlayerEvaluation;
-            black: PlayerEvaluation;
-        };
-        post: {
-            red: PlayerEvaluation;
-            black: PlayerEvaluation;
-        };
-        diff: {
-            red: PlayerEvaluation;
-            black: PlayerEvaluation;
-        };
-    }
     // 初始化moveEvaluation为所有0的对象，确保首次游戏时显示EVALUATION UI
-    const [moveEvaluation, setMoveEvaluation] = useState<MoveEvaluation>({
-        pre: {
-            red: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 },
-            black: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 }
-        },
-        post: {
-            red: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 },
-            black: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 }
-        },
-        diff: {
-            red: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 },
-            black: { total: 0, material: 0, position: 0, safety: 0, mobility: 0, threat: 0 }
-        }
-    });
+    const [moveEvaluation, setMoveEvaluation] = useState<MoveEvaluation>(createZeroMoveEvaluation);
     // 缓存上一手 post 评估，供下一步作 pre，避免每步双次整盘评估
     const cachedBoardEvalRef = useRef<{
         hash: string;
@@ -707,7 +638,7 @@ const App: React.FC = () => {
     const openingBookEnabled = true;
 
     // VALUE_WEIGHTS for chess evaluation
-    const [valueWeights, setValueWeights] = useState({
+    const [valueWeights, setValueWeights] = useState<ValueWeights>({
         material: 1,
         position: 1,
         threat: 1,
@@ -738,7 +669,6 @@ const App: React.FC = () => {
         control: [] as Position[],
         controllers: [] as Position[]
     }).current;
-    const emptyValidMoves = useRef<Position[]>([]).current;
 
     // Worker函数调用封装
     const workerGetValidMoves = useRef((board: Board, pos: Position, requestId?: string): Promise<Position[]> => {
@@ -1340,38 +1270,6 @@ const App: React.FC = () => {
         }
     };
 
-    // 获取棋盘材质显示名称
-    const getSkinDisplayName = (skin: Skin): string => {
-        switch (skin) {
-            case 'stone-board': return 'Stone';
-            case 'wood-board': return 'Wood';
-
-            case 'paper-board': return 'Paper';
-            case 'glass-board': return 'Glass';
-            default: return 'Board';
-        }
-    };
-
-    // 获取棋子材质显示名称
-    const getMaterialDisplayName = (material: PieceMaterial): string => {
-        switch (material) {
-            case 'wood': return 'Wood';
-            case 'stone': return 'Stone';
-            case 'metal': return 'Metal';
-            case 'glass': return 'Glass';
-            default: return 'Pieces';
-        }
-    };
-
-    // Get button style - 统一使用底部开关的配色
-    const getButtonStyle = (disabled?: boolean) => {
-        return {
-            backgroundColor: disabled ? 'rgba(28, 25, 23, 0.3)' : 'rgba(28, 25, 23, 0.5)', // 禁用时透明度降低
-            borderColor: disabled ? '#3f3d3a' : '#57534e', // 禁用时边框颜色变灰
-            color: disabled ? '#927659' : '#d6d3d1', // 禁用时文本颜色变灰
-        } as React.CSSProperties;
-    };
-
 
 
     const flushAiSearchProgress = () => {
@@ -1545,6 +1443,7 @@ const App: React.FC = () => {
                     ply,
                     gameId: capturedGameId,
                     openingBookEnabled,
+                    lmrEnabled,
                     exactRootScores: false,
                     excludedRootMoves: [...excludedRootMoves]
                 }
@@ -3335,6 +3234,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     ply: moveHistory.length,
                     gameId: capturedGameId,
                     openingBookEnabled: openingBookEnabled,
+                    lmrEnabled,
                     exactRootScores: true,
                     exactRootLimit: analysisScale
                     }
@@ -4083,6 +3983,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     ply: 0,
                     gameId: newGameId,
                     openingBookEnabled,
+                    lmrEnabled,
                     exactRootScores: true,
                     exactRootLimit: analysisScale
                 }
@@ -4152,78 +4053,30 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
 
     const showGameControls = activeTab === 'game' && !isReplaying && !isSetupMode;
     const blackPanelControls = showGameControls && (
-        <>
-            <button
-                onClick={handleRestart}
-                disabled={isThinking || !!onlineInfo}
-                style={getButtonStyle()}
-                className="game-action disabled:opacity-50"
-            >
-                <ArrowPathIcon className="w-4 h-4" />
-                <span className="text-xs">Restart</span>
-            </button>
-            <button
-                onClick={handleGameAnalysis}
-                disabled={(turn === 'red' ? redIsAuto : blackIsAuto) || isThinking || !!gameOver}
-                style={getButtonStyle()}
-                className={`game-action disabled:opacity-50 ${isAnalysisMode ? 'bg-blue-600/30 border-stone-600' : ''}`}
-            >
-                {isAnalysisMode && isThinking ? (
-                    <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
-                ) : (
-                    <BarChartIcon className="w-4 h-4" />
-                )}
-                <span className="text-xs">Analysis</span>
-            </button>
-            <button
-                onClick={() => { void handleUndo(); }}
-                disabled={!!onlineInfo || boardHistory.length < 1 || (!!gameOver && !pendingGameOver) || isThinking}
-                style={getButtonStyle()}
-                className="game-action disabled:opacity-50"
-            >
-                <UndoIcon className="w-6 h-6" />
-                <span className="text-xs">Undo</span>
-            </button>
-        </>
-    );
-    const switchButton = (
-        <button
-            onClick={handleSwitchSide}
-            disabled={!!onlineInfo || !!gameOver || isThinking}
-            style={getButtonStyle()}
-            className="game-action disabled:opacity-50"
-        >
-            <ArrowsLeftRightIcon className="w-6 h-6" />
-            <span className="text-xs">Switch</span>
-        </button>
+        <BlackGameControls
+            isThinking={isThinking}
+            isOnline={!!onlineInfo}
+            isAnalysisMode={isAnalysisMode}
+            isCurrentTurnAuto={turn === 'red' ? redIsAuto : blackIsAuto}
+            hasGameOver={!!gameOver}
+            canUndo={!onlineInfo && boardHistory.length >= 1 && (!gameOver || !!pendingGameOver)}
+            onRestart={handleRestart}
+            onAnalysis={handleGameAnalysis}
+            onUndo={() => { void handleUndo(); }}
+        />
     );
     const redPanelControls = showGameControls && (
-        <>
-            {!portrait && switchButton}
-            <button
-                onClick={() => setRedIsAuto(prev => !prev)}
-                disabled={!!onlineInfo || !!gameOver || isThinking}
-                style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
-                className={`game-action ${
-                    redIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
-                }`}
-            >
-                <LightBulbIcon className="w-6 h-6" />
-                <span className="text-xs text-stone-300">R: {redIsAuto ? "Auto" : "Manual"}</span>
-            </button>
-            {portrait && switchButton}
-            <button
-                onClick={() => setBlackIsAuto(prev => !prev)}
-                disabled={!!onlineInfo || !!gameOver || isThinking}
-                style={getButtonStyle(!!onlineInfo || !!gameOver || isThinking)}
-                className={`game-action ${
-                    blackIsAuto ? 'bg-amber-600/30 border-amber-500 ring-2 ring-amber-500/30' : ''
-                }`}
-            >
-                <LightBulbIcon className="w-6 h-6" />
-                <span className="text-xs text-stone-300">B: {blackIsAuto ? "Auto" : "Manual"}</span>
-            </button>
-        </>
+        <RedGameControls
+            portrait={portrait}
+            isOnline={!!onlineInfo}
+            hasGameOver={!!gameOver}
+            isThinking={isThinking}
+            redIsAuto={redIsAuto}
+            blackIsAuto={blackIsAuto}
+            onSwitchSide={handleSwitchSide}
+            onToggleRedAuto={() => setRedIsAuto(prev => !prev)}
+            onToggleBlackAuto={() => setBlackIsAuto(prev => !prev)}
+        />
     );
 
     return (
@@ -4278,1007 +4131,184 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     onDropBlack={handleDropOnBlackPanel}
                 />
 
-                <div ref={boardFlyLayerRef} className="relative order-2 lg:order-2 w-full max-w-[500px] flex justify-center overflow-visible">
-                    <ChessBoard 
-                        board={displayBoard} 
-                        onSelect={handlePieceSelect} 
-                        onMove={handleMove}
-                        onRightClick={handleRightClickOnBoard}
-                        selectedPos={selectedPos}
-                        validMoves={isSetupMode ? emptyValidMoves : validMoves}
-                        turn={currentTurn}
-                        lastMove={isSetupMode || isReplaying || isPreviewing ? null : displayLastMove}
-                        hintMove={hintMove}
-                        flip={isFlipped}
-                        isSetupMode={isSetupMode}
-                        skin={skin}
-                        material={material}
-                        playerColor={playerColor}
-                        boardBgColor={enableCustomColors ? boardBgColor : undefined}
-                        boardLineColor={enableCustomColors ? boardLineColor : undefined}
-                        coordinateStyle={coordinateStyle}
-                        onDragStart={handleDragStart}
-                        onDrop={handleDropOnBoard}
-                        pieceRelations={pieceRelations}
-                        moveAnimation={moveAnimation}
-                        pieceEval={selectedPieceEval}
-                        isCheck={checkAlert}
-                        hiddenBestMove={isSetupMode ? null : hiddenBestMove}
-                        analysisBestMove={isSetupMode ? null : isReplaying || isPreviewing ? navigationMove : analysisBestMove}
-                    />
-
-                    {isSetupMode && (
-                        <div className="river-nav" role="group" aria-label="Setup piece collection">
-                            <button
-                                type="button"
-                                onClick={collectSelectedSetupPiece}
-                                onDragOver={(event) => event.preventDefault()}
-                                onDrop={handleSetupCollectDrop}
-                                disabled={!selectedPos || !board[selectedPos.r]?.[selectedPos.c]}
-                                className="river-nav-button"
-                                aria-label="Collect selected piece"
-                                title="Collect selected piece"
-                            >
-                                <ArrowPathIcon className="h-5 w-5" />
-                            </button>
-                        </div>
-                    )}
-
-                    {isReplaying && !showAnalysisRiverNav && (
-                        <div className="river-nav" role="group" aria-label="Replay navigation">
-                            <button
-                                type="button"
-                                onClick={() => jumpReplay(0)}
-                                disabled={replayIndex === 0}
-                                className="river-nav-button"
-                                aria-label="First move"
-                                title="First move"
-                            >
-                                <FirstPageIcon className="h-5 w-5" />
-                            </button>
-                            <button
-                                type="button"
-                                onClick={prevReplay}
-                                disabled={replayIndex === 0}
-                                className="river-nav-button"
-                                aria-label="Previous move"
-                                title="Previous move"
-                            >
-                                <ChevronLeftIcon className="h-5 w-5" />
-                            </button>
-                            <button
-                                type="button"
-                                onClick={nextReplay}
-                                disabled={replayIndex === allReplayBoards.length - 1}
-                                className="river-nav-button"
-                                aria-label="Next move"
-                                title="Next move"
-                            >
-                                <ChevronRightIcon className="h-5 w-5" />
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => jumpReplay(allReplayBoards.length - 1)}
-                                disabled={replayIndex === allReplayBoards.length - 1}
-                                className="river-nav-button"
-                                aria-label="Last move"
-                                title="Last move"
-                            >
-                                <LastPageIcon className="h-5 w-5" />
-                            </button>
-                        </div>
-                    )}
-
-                    {isThinking && !isReplaying && (
-                        <div className="absolute z-40 pointer-events-none" style={{
-                            top: '50%',
-                            left: '50%',
-                            transform: 'translate(-50%, -50%)'
-                        }}>
-                            <GearIcon className="text-amber-400 animate-spin" style={{
-                                width: '48px',
-                                height: '48px',
-                                filter: 'drop-shadow(0 0 8px rgba(251, 191, 36, 0.5))'
-                            }} />
-                        </div>
-                    )}
-                    
-                    {flyingPiece && (
-                         <FlyingPiece 
-                             piece={flyingPiece.piece}
-                             startPos={flyingPiece.from}
-                             targetPos={flyingPiece.target}
-                             isFlipped={isFlipped}
-                             material={material}
-                             scale={Math.min(1, (boardFlyLayerRef.current?.clientWidth ?? 500) / 500)}
-                         />
-                    )}
-                    
-
-
-                    {checkAlert && !gameOver && !isReplaying && !isSetupMode && !isPreviewing && (
-                        <div
-                            className="absolute pointer-events-none z-20 animate-pulse"
-                            style={{
-                                top: '50%',
-                                left: '50%',
-                                transform: 'translate(-50%, -50%)'
-                            }}
-                        >
-                            <BoltIcon
-                                className="text-red-500"
-                                style={{
-                                    width: '48px',
-                                    height: '48px',
-                                    opacity: 0.85,
-                                    filter: 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.5))'
-                                }}
-                            />
-                        </div>
-                    )}
-
-                    {showAnalysisRiverNav && (
-                        <div className="river-nav" role="group" aria-label="Analysis variation navigation">
-                            <button type="button" onClick={() => void updateAnalysisPreview(0)} className="river-nav-button" aria-label="First analysis move" title="First move">
-                                <FirstPageIcon className="h-5 w-5" />
-                            </button>
-                            <button type="button" onClick={() => void updateAnalysisPreview(Math.max(0, analysisPreviewIndex - 1))} disabled={analysisPreviewIndex <= 0} className="river-nav-button" aria-label="Previous analysis move" title="Previous move">
-                                <ChevronLeftIcon className="h-5 w-5" />
-                            </button>
-                            <button type="button" onClick={() => void restoreAnalysisPreview()} disabled={!isPreviewing} className="river-nav-button text-red-400" aria-label="Restore position" title="Restore">
-                                <ArrowPathIcon className="h-5 w-5" />
-                            </button>
-                            <button type="button" onClick={() => void updateAnalysisPreview(analysisPreviewIndex + 1)} disabled={analysisPreviewIndex >= analysisMoves[selectedAnalysisMove!].moveSequence.length - 1} className="river-nav-button" aria-label="Next analysis move" title="Next move">
-                                <ChevronRightIcon className="h-5 w-5" />
-                            </button>
-                            <button type="button" onClick={() => void updateAnalysisPreview(analysisMoves[selectedAnalysisMove!].moveSequence.length - 1)} className="river-nav-button" aria-label="Last analysis move" title="Last move">
-                                <LastPageIcon className="h-5 w-5" />
-                            </button>
-                        </div>
-                    )}
-
-                    {repetitionWarning && !isReplaying && !isSetupMode && (
-                        <div className="absolute top-1/4 left-1/2 transform -translate-x-1/2 -translate-y-1/2 pointer-events-none z-30">
-                            <div className="bg-transparent text-orange-500 text-2xl font-extrabold tracking-wide whitespace-nowrap drop-shadow-md animate-pulse">
-                                {repetitionWarning}
-                            </div>
-                        </div>
-                    )}
-
-                    {pendingGameOver && !gameOver && !isReplaying && !isSetupMode && (
-                        <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20">
-                            <div className="bg-amber-600/10 px-6 py-4 rounded-2xl text-xl font-bold">
-                                <div className="text-center mb-2 text-yellow-600">
-                                    {pendingGameOver.status === 'checkmate' ? '🏁 Checkmate!' : '🏁 Stalemate!'}
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    {gameOver && gameOver.status !== 'setup' && !isReplaying && (
-                        <div
-                            className="absolute inset-x-0 z-50 flex items-center pointer-events-none"
-                            style={{
-                                top: '50%',
-                                transform: 'translateY(-50%)'
-                            }}
-                        >
-                            <div className="flex flex-1 justify-end pr-2">
-                                <button
-                                    type="button"
-                                    onClick={startReplay}
-                                    className="pointer-events-auto px-5 py-2 rounded-full font-bold text-base bg-transparent text-red-600 border border-red-600/40 hover:bg-red-600/10 transition-colors"
-                                >
-                                    Replay
-                                </button>
-                            </div>
-                            <div className="animate-scaleUp px-1 text-4xl font-extrabold tracking-wide drop-shadow-md text-red-500/90 whitespace-nowrap">
-                                {gameOver.status === 'draw' ? 'DRAW' : (gameOver.winner === playerColor ? 'WIN' : 'LOST')}
-                            </div>
-                            <div className="flex flex-1 justify-start pl-2">
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        if (onlineInfo) {
-                                            // 返回大厅会重置棋局并释放 Worker，不会立即重建引擎。
-                                            leaveToLobby();
-                                            return;
-                                        }
-                                        handleRetry();
-                                    }}
-                                    disabled={!onlineInfo && boardHistory.length < 2}
-                                    className="pointer-events-auto px-5 py-2 rounded-full font-bold text-base bg-transparent text-red-600 border border-red-600/40 hover:bg-red-600/10 transition-colors disabled:opacity-40"
-                                >
-                                    {onlineInfo ? 'Leave' : 'Retry'}
-                                </button>
-                            </div>
-                        </div>
-                    )}
-                </div>
+                <BoardStage
+                    boardFlyLayerRef={boardFlyLayerRef}
+                    board={displayBoard}
+                    onSelect={handlePieceSelect}
+                    onMove={handleMove}
+                    onRightClick={handleRightClickOnBoard}
+                    selectedPos={selectedPos}
+                    validMoves={validMoves}
+                    turn={currentTurn}
+                    lastMove={displayLastMove}
+                    hintMove={hintMove}
+                    flip={isFlipped}
+                    isSetupMode={isSetupMode}
+                    skin={skin}
+                    material={material}
+                    playerColor={playerColor}
+                    boardBgColor={enableCustomColors ? boardBgColor : undefined}
+                    boardLineColor={enableCustomColors ? boardLineColor : undefined}
+                    coordinateStyle={coordinateStyle}
+                    onDragStart={handleDragStart}
+                    onDrop={handleDropOnBoard}
+                    pieceRelations={pieceRelations}
+                    moveAnimation={moveAnimation}
+                    pieceEval={selectedPieceEval}
+                    isCheck={checkAlert}
+                    hiddenBestMove={hiddenBestMove}
+                    analysisBestMove={isReplaying || isPreviewing ? navigationMove : analysisBestMove}
+                    canCollectSelectedPiece={!!selectedPos && !!board[selectedPos.r]?.[selectedPos.c]}
+                    onCollectSelectedPiece={collectSelectedSetupPiece}
+                    onSetupCollectDrop={handleSetupCollectDrop}
+                    isReplaying={isReplaying}
+                    replayIndex={replayIndex}
+                    replayLastIndex={allReplayBoards.length - 1}
+                    onJumpReplay={jumpReplay}
+                    onPrevReplay={prevReplay}
+                    onNextReplay={nextReplay}
+                    showAnalysisRiverNav={showAnalysisRiverNav}
+                    analysisPreviewIndex={analysisPreviewIndex}
+                    analysisSequenceLength={selectedAnalysisMove !== null ? (analysisMoves[selectedAnalysisMove]?.moveSequence.length ?? 0) : 0}
+                    isPreviewing={isPreviewing}
+                    onUpdateAnalysisPreview={(seqIndex) => { void updateAnalysisPreview(seqIndex); }}
+                    onRestoreAnalysisPreview={() => { void restoreAnalysisPreview(); }}
+                    isThinking={isThinking}
+                    flyingPiece={flyingPiece}
+                    repetitionWarning={repetitionWarning}
+                    pendingGameOver={pendingGameOver}
+                    gameOver={gameOver}
+                    isOnline={!!onlineInfo}
+                    canRetry={boardHistory.length >= 2}
+                    onStartReplay={startReplay}
+                    onGameOverAction={() => {
+                        if (onlineInfo) {
+                            // 返回大厅会重置棋局并释放 Worker，不会立即重建引擎。
+                            leaveToLobby();
+                            return;
+                        }
+                        handleRetry();
+                    }}
+                />
                 
                 <div className={`${portrait && showGameControls && !isThinking && !lastSearchBench && !(isAnalysisMode && analysisMoves.length) ? 'hidden' : 'flex'} order-4 lg:order-3 flex-col h-auto lg:h-[550px] w-full lg:w-[300px] bg-stone-800/90 backdrop-blur p-3 pb-5 lg:pb-3 rounded-xl shadow-2xl border border-stone-700 transition-colors duration-300 overflow-y-auto`}>
                 {/* Settings Tab Content */}
                 {activeTab === 'settings' && (
-                    <div className="flex flex-col gap-3">
-                        {/* Board Skin and Piece Skin */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center gap-2 mb-3">
-                                <PaletteIcon className="w-5 h-5 text-amber-400" />
-                                <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Board & Pieces</span>
-                            </div>
-                            
-                            {/* 皮肤选择器 */}
-                            <div className="relative mb-3">
-                                <button 
-                                    onClick={() => setShowSkinSelector(!showSkinSelector)} 
-                                    style={getButtonStyle()}
-                                    className="w-full px-3 py-3 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex items-center justify-between gap-1 border border-stone-600 shadow-sm hover:opacity-80 active:scale-95 text-left"
-                                >
-                                    <div className="flex items-center gap-2">
-                                        <SquareIcon className="w-4 h-4" />
-                                        <span className="text-xs">Board Skin</span>
-                                    </div>
-                                    <span className="text-xs font-bold">{getSkinDisplayName(skin)}</span>
-                                </button>
-                                {/* 皮肤选择面板 */}
-                                {showSkinSelector && (
-                                    <div className="absolute right-0 mt-2 bg-stone-800 border-2 border-stone-700 rounded-lg shadow-xl p-2 grid grid-cols-2 gap-2 z-50">
-                                        {(['stone-board', 'wood-board', 'paper-board', 'glass-board'] as Skin[]).map((s) => (
-                                            <button
-                                                key={s}
-                                                onClick={() => {
-                                                    setSkin(s);
-                                                    setShowSkinSelector(false);
-                                                }}
-                                                className={`p-3 rounded-lg transition-[border-color,box-shadow] border-2 ${skin === s ? 'border-amber-500 ring-2 ring-amber-500/30' : 'border-stone-600 hover:border-stone-500'}`}
-                                                style={{
-                                                    backgroundColor: SKINS[s].boardBg,
-                                                    borderColor: SKINS[s].border,
-                                                }}
-                                            >
-                                                <div className="w-full h-full flex items-center justify-center">
-                                                    <span className={`text-xs font-bold ${SKINS[s].boardBg === '#5B4B00' ? 'text-white' : 'text-stone-800'}`}>
-                                                        {getSkinDisplayName(s)}
-                                                    </span>
-                                                </div>
-                                            </button>
-                                        ))}
-                                    </div>
-                                )}
-                            </div>
-                            
-                            {/* 棋子材质选择器 */}
-                            <div className="relative">
-                                <button 
-                                    onClick={() => setShowMaterialSelector(!showMaterialSelector)} 
-                                    style={getButtonStyle()}
-                                    className="w-full px-3 py-3 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex items-center justify-between gap-1 border border-stone-600 shadow-sm hover:opacity-80 active:scale-95 text-left"
-                                >
-                                    <div className="flex items-center gap-2">
-                                        <AdjustmentsIcon className="w-4 h-4" />
-                                        <span className="text-xs">Piece Skin</span>
-                                    </div>
-                                    <span className="text-xs font-bold">{getMaterialDisplayName(material)}</span>
-                                </button>
-                                {/* 棋子材质选择面板 */}
-                                {showMaterialSelector && (
-                                    <div className="absolute right-0 mt-2 bg-stone-800 border-2 border-stone-700 rounded-lg shadow-xl p-2 grid grid-cols-2 gap-2 z-50">
-                                        {(['wood', 'stone', 'metal', 'glass'] as PieceMaterial[]).map((m) => (
-                                            <button
-                                                key={m}
-                                                onClick={() => {
-                                                    setMaterial(m);
-                                                    setShowMaterialSelector(false);
-                                                }}
-                                                className={`p-3 rounded-lg transition-[border-color,box-shadow] border-2 ${material === m ? 'border-amber-500 ring-2 ring-amber-500/30' : 'border-stone-600 hover:border-stone-500'}`}
-                                                style={{
-                                                    backgroundColor: m === 'wood' ? '#D2B48C' : 
-                                                                      m === 'stone' ? '#808080' : 
-                                                                      m === 'metal' ? '#4A2C17' : 
-                                                                      'rgba(255, 255, 255, 0.1)',
-                                                    borderColor: m === 'wood' ? '#8B4513' : 
-                                                                 m === 'stone' ? '#808080' : 
-                                                                 m === 'metal' ? '#2D1810' : 
-                                                                     'rgba(139, 0, 0, 0.8)',
-                                                }}
-                                            >
-                                                <div className="w-full h-full flex items-center justify-center">
-                                                    <span className={`text-xs font-bold ${m === 'glass' ? 'text-white' : 
-                                                                       m === 'metal' ? 'text-amber-300' : 
-                                                                       m === 'stone' ? 'text-red-500' : 
-                                                                       'text-stone-800'}`}>
-                                                        {getMaterialDisplayName(m)}
-                                                    </span>
-                                                </div>
-                                            </button>
-                                        ))}
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-                        
-                        {/* Coordinate System Settings */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center justify-between mb-3">
-                                <div className="flex items-center gap-2">
-                                    <SquareIcon className="w-5 h-5 text-amber-400" />
-                                    <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Coordinates</span>
-                                </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                                <select
-                                    value={coordinateStyle}
-                                    onChange={(e) => setCoordinateStyle(e.target.value as 'chinese' | 'western')}
-                                    className="flex-1 py-2 px-3 bg-stone-700 hover:bg-stone-600 rounded-lg font-bold text-stone-300 text-xs border border-stone-600 transition-colors appearance-none cursor-pointer"
-                                >
-                                    <option value="chinese" className="bg-stone-800 text-stone-300">
-                                        Chinese
-                                    </option>
-                                    <option value="western" className="bg-stone-800 text-stone-300">
-                                        Western
-                                    </option>
-                                </select>
-                            </div>
-                        </div>
-                        
-                        <div className="flex items-center justify-between bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center gap-2">
-                                <SpeakerWaveIcon className="w-5 h-5 text-stone-400" />
-                                <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Music</span>
-                            </div>
-                            <label className="relative inline-flex items-center cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={isMusicEnabled}
-                                    onChange={(e) => toggleMusic(e.target.checked)}
-                                    className="sr-only peer"
-                                />
-                                <div className="w-11 h-6 bg-stone-700 peer-focus:outline-none rounded-full peer transition-colors peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-[transform,border-color] peer-checked:bg-amber-600"></div>
-                            </label>
-                        </div>
-                        
-                        {/* Opening Book Settings */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center justify-between mb-3">
-                                <div className="flex items-center gap-2">
-                                    <SparklesIcon className="w-5 h-5 text-amber-400" />
-                                    <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Opening Book</span>
-                                </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                                <button 
-                                    onClick={() => fileInputRef.current?.click()}
-                                    className="flex-1 flex items-center justify-center gap-2 py-2 px-3 bg-stone-700 hover:bg-stone-600 rounded-lg font-bold text-stone-300 text-xs border border-stone-600 transition-colors"
-                                >
-                                    <LoadIcon className="w-4 h-4" />
-                                    <span>Load BOOK</span>
-                                </button>
-                                <input
-                                    type="file"
-                                    ref={fileInputRef}
-                                    accept=".txt"
-                                    className="hidden"
-                                    onChange={handleLoadOpeningBook}
-                                />
-                            </div>
-                        </div>
-
-                        {/* AI Search Depth Settings */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center justify-between mb-3">
-                                <div className="flex items-center gap-2">
-                                    <AdjustmentsIcon className="w-5 h-5 text-amber-400" />
-                                    <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Search Depth</span>
-                                </div>
-                            </div>
-                            <div className="flex flex-col gap-2">
-                                <label className="flex items-center gap-2">
-                                    <span className="w-28 shrink-0 text-xs text-stone-400">Play</span>
-                                    <select
-                                        value={playDepth}
-                                        onChange={(e) => setPlayDepth(parseInt(e.target.value))}
-                                        className="flex-1 py-2 px-3 bg-stone-700 hover:bg-stone-600 rounded-lg font-bold text-stone-300 text-xs border border-stone-600 transition-colors appearance-none cursor-pointer"
-                                    >
-                                        {[8, 9, 10, 11, 12, 13, 14].map((depth) => (
-                                            <option key={depth} value={depth} className="bg-stone-800 text-stone-300">
-                                                Depth {depth}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </label>
-                                <label className="flex items-center gap-2">
-                                    <span className="w-28 shrink-0 text-xs text-stone-400">Analysis</span>
-                                    <select
-                                        value={analysisDepth}
-                                        onChange={(e) => setAnalysisDepth(parseInt(e.target.value))}
-                                        className="flex-1 py-2 px-3 bg-stone-700 hover:bg-stone-600 rounded-lg font-bold text-stone-300 text-xs border border-stone-600 transition-colors appearance-none cursor-pointer"
-                                    >
-                                        {[8, 9, 10, 11, 12, 13, 14].map((depth) => (
-                                            <option key={depth} value={depth} className="bg-stone-800 text-stone-300">
-                                                Depth {depth}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </label>
-                                <label className="flex items-center gap-2">
-                                    <span className="w-28 shrink-0 text-xs text-stone-400">Analysis Scale</span>
-                                    <select
-                                        value={analysisScale}
-                                        onChange={(e) => setAnalysisScale(parseInt(e.target.value))}
-                                        className="flex-1 py-2 px-3 bg-stone-700 hover:bg-stone-600 rounded-lg font-bold text-stone-300 text-xs border border-stone-600 transition-colors appearance-none cursor-pointer"
-                                    >
-                                        {[10, 20, 30, 40, 50].map((scale) => (
-                                            <option key={scale} value={scale} className="bg-stone-800 text-stone-300">
-                                                {scale}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </label>
-                            </div>
-                        </div>
-
-                        {/* VALUE_WEIGHTS Settings */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center justify-between mb-3">
-                                <div className="flex items-center gap-2">
-                                    <AdjustmentsIcon className="w-5 h-5 text-amber-400" />
-                                    <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Evaluation Weights</span>
-                                </div>
-                            </div>
-                            
-                            <div className="grid grid-cols-2 gap-4">
-                                {/* Material Weight */}
-                                <div className="mb-1">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <span className="text-xs text-stone-400">Material</span>
-                                        <span className="text-xs text-stone-300 font-mono">{valueWeights.material.toFixed(2)}</span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="2"
-                                        step="0.01"
-                                        value={valueWeights.material}
-                                        onChange={(e) => setValueWeights(prev => ({ ...prev, material: parseFloat(e.target.value) }))}
-                                        className="w-full h-2 bg-stone-700 rounded-lg appearance-none cursor-pointer"
-                                    />
-                                </div>
-                                
-                                {/* Position Weight */}
-                                <div className="mb-1">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <span className="text-xs text-stone-400">Position</span>
-                                        <span className="text-xs text-stone-300 font-mono">{valueWeights.position.toFixed(2)}</span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="2"
-                                        step="0.01"
-                                        value={valueWeights.position}
-                                        onChange={(e) => setValueWeights(prev => ({ ...prev, position: parseFloat(e.target.value) }))}
-                                        className="w-full h-2 bg-stone-700 rounded-lg appearance-none cursor-pointer"
-                                    />
-                                </div>
-                                
-                                {/* Threat Weight */}
-                                <div className="mb-1">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <span className="text-xs text-stone-400">Threat</span>
-                                        <span className="text-xs text-stone-300 font-mono">{valueWeights.threat.toFixed(2)}</span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="2"
-                                        step="0.01"
-                                        value={valueWeights.threat}
-                                        onChange={(e) => setValueWeights(prev => ({ ...prev, threat: parseFloat(e.target.value) }))}
-                                        className="w-full h-2 bg-stone-700 rounded-lg appearance-none cursor-pointer"
-                                    />
-                                </div>
-                                
-                                
-                                {/* Safety Weight */}
-                                <div className="mb-1">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <span className="text-xs text-stone-400">Safety</span>
-                                        <span className="text-xs text-stone-300 font-mono">{valueWeights.safety.toFixed(2)}</span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="2"
-                                        step="0.01"
-                                        value={valueWeights.safety}
-                                        onChange={(e) => setValueWeights(prev => ({ ...prev, safety: parseFloat(e.target.value) }))}
-                                        className="w-full h-2 bg-stone-700 rounded-lg appearance-none cursor-pointer"
-                                    />
-                                </div>
-                                
-                                {/* Mobility Weight */}
-                                <div className="mb-1">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <span className="text-xs text-stone-400">Mobility</span>
-                                        <span className="text-xs text-stone-300 font-mono">{valueWeights.mobility.toFixed(2)}</span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="2"
-                                        step="0.01"
-                                        value={valueWeights.mobility}
-                                        onChange={(e) => setValueWeights(prev => ({ ...prev, mobility: parseFloat(e.target.value) }))}
-                                        className="w-full h-2 bg-stone-700 rounded-lg appearance-none cursor-pointer"
-                                    />
-                                </div>
-                            </div>
-                        </div>
-                        
-                        {/* Board Color Settings */}
-                        <div className="bg-stone-900/50 p-3 rounded-lg border border-stone-700">
-                            <div className="flex items-center justify-between mb-3">
-                                <div className="flex items-center gap-2">
-                                    <SquareIcon className="w-5 h-5 text-amber-400" />
-                                    <span className="text-xs font-semibold text-stone-300 uppercase tracking-wide">Board</span>
-                                </div>
-                                <label className="relative inline-flex items-center cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        checked={enableCustomColors}
-                                        onChange={(e) => setEnableCustomColors(e.target.checked)}
-                                        className="sr-only peer"
-                                    />
-                                    <div className="w-11 h-6 bg-stone-700 peer-focus:outline-none rounded-full peer transition-colors peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-600 after:border after:rounded-full after:h-5 after:w-5 after:transition-[transform,border-color] peer-checked:bg-amber-500"></div>
-                                </label>
-                            </div>
-                            
-                            {/* Background Color */}
-                            <div className="space-y-2 mb-3">
-                                <div className="flex justify-between items-center">
-                                    <span className="text-xs text-stone-400">Background</span>
-                                    <input
-                                        type="color"
-                                        value={boardBgColor}
-                                        onChange={(e) => setBoardBgColor(e.target.value)}
-                                        disabled={!enableCustomColors}
-                                        className="w-8 h-8 rounded cursor-pointer border border-stone-600 disabled:opacity-50 disabled:cursor-not-allowed"
-                                    />
-                                </div>
-                            </div>
-                            
-                            {/* Line Color */}
-                            <div className="space-y-2">
-                                <div className="flex justify-between items-center">
-                                    <span className="text-xs text-stone-400">Lines</span>
-                                    <input
-                                        type="color"
-                                        value={boardLineColor}
-                                        onChange={(e) => setBoardLineColor(e.target.value)}
-                                        disabled={!enableCustomColors}
-                                        className="w-8 h-8 rounded cursor-pointer border border-stone-600 disabled:opacity-50 disabled:cursor-not-allowed"
-                                    />
-                                </div>
-                            </div>
-                        </div>
-                    </div>
+                    <SettingsPanel
+                        skin={skin}
+                        onSkinChange={setSkin}
+                        material={material}
+                        onMaterialChange={setMaterial}
+                        coordinateStyle={coordinateStyle}
+                        onCoordinateStyleChange={setCoordinateStyle}
+                        isMusicEnabled={isMusicEnabled}
+                        onToggleMusic={toggleMusic}
+                        onLoadOpeningBook={handleLoadOpeningBook}
+                        playDepth={playDepth}
+                        onPlayDepthChange={setPlayDepth}
+                        analysisDepth={analysisDepth}
+                        onAnalysisDepthChange={setAnalysisDepth}
+                        analysisScale={analysisScale}
+                        onAnalysisScaleChange={setAnalysisScale}
+                        lmrEnabled={lmrEnabled}
+                        onLmrEnabledChange={setLmrEnabled}
+                        valueWeights={valueWeights}
+                        onValueWeightChange={(key, value) => setValueWeights(prev => ({ ...prev, [key]: value }))}
+                        enableCustomColors={enableCustomColors}
+                        onEnableCustomColorsChange={setEnableCustomColors}
+                        boardBgColor={boardBgColor}
+                        onBoardBgColorChange={setBoardBgColor}
+                        boardLineColor={boardLineColor}
+                        onBoardLineColorChange={setBoardLineColor}
+                    />
                 )}
 
-                    {!isReplaying && !isSetupMode ? (
-                        <div className="flex flex-col h-full">
-                            
-                            {/* Game Tab Content */}
-                            {activeTab === 'game' && (
-                                <div className="grid grid-cols-2 gap-3 mb-auto">
-                                {!portrait && <>{blackPanelControls}{redPanelControls}</>}
-
-                                {/* 着法序列棋谱控件 - 与Replay模式完全一致 (Analysis模式下显示，或者在Game模式下搜索完成后显示) */}
-                                {isAnalysisMode && analysisMoves.length > 0 && (
-                                    <div className="col-span-2 mt-2">
-                                        {/* 所有着法序列 - 与Replay模式完全一致 */}
-                                        <div className="w-full bg-stone-900/90 rounded-md border border-stone-700 p-2 overflow-y-auto text-xs">
-                                                <div className="w-full space-y-1 overflow-y-auto max-h-48">
-                                                    {analysisMoves.map((item, index) => {
-                                                        return (
-                                                            <div 
-                                                                key={index}
-                                                                onClick={() => {
-                                                                    if (selectedAnalysisMove === index) {
-                                                                        setSelectedAnalysisMove(null);
-                                                                        setAnalysisPreviewIndex(-1);
-                                                                    } else {
-                                                                        setSelectedAnalysisMove(index);
-                                                                        setAnalysisPreviewIndex(-1);
-                                                                    }
-                                                                }}
-                                                                className={`p-1 border rounded cursor-pointer ${selectedAnalysisMove === index ? 'bg-stone-700 border-stone-500' : 'bg-stone-800/50 border-stone-700'}`}
-                                                            >
-                                                                <div className="flex items-center whitespace-nowrap">
-                                                                    <span className="text-stone-300 font-mono whitespace-nowrap">({index + 1})({Math.round(item.score)})</span>
-                                                                </div>
-                                                                {/* 显示着法序列 */}
-                                                                {selectedAnalysisMove === index && item.moveSequence.length > 0 && (
-                                                                    <div className="mt-1 text-xs text-stone-400 font-mono">
-                                                                        {/* 显示着法序列 */}
-                                                                        {item.moveSequence.map((seqMove, seqIndex) => {
-                                                                            return (
-                                                                                <div 
-                                                                                    key={seqIndex}
-                                                                                    onClick={async (e) => {
-                                                                                        e.stopPropagation();
-                                                                                        // 保存当前棋盘状态作为预览的基准（如果是第一次预览）
-                                                                                        let baseBoard = originalBoardForPreview;
-                                                                                        if (!isPreviewing) {
-                                                                                            // 保存当前棋盘状态
-                                                                                            const currentBoard = board;
-                                                                                            setOriginalBoardForPreview(currentBoard);
-                                                                                            setIsPreviewing(true);
-                                                                                            baseBoard = currentBoard;
-                                                                                        }
-                                                                                        
-                                                                                        // 确保有基准棋盘状态
-                                                                                        if (!baseBoard) return;
-                                                                                        
-                                                                                        // 创建一个新的棋盘副本
-                                                                                        let tempBoard = JSON.parse(JSON.stringify(baseBoard));
-                                                                                        
-                                                                                        // 应用从第一步到当前选中着法的所有着法
-                                                                                        for (let i = 0; i <= seqIndex; i++) {
-                                                                                            const previewMove = item.moveSequence[i];
-                                                                                            tempBoard[previewMove.to.r][previewMove.to.c] = tempBoard[previewMove.from.r][previewMove.from.c];
-                                                                                            tempBoard[previewMove.from.r][previewMove.from.c] = null;
-                                                                                        }
-                                                                                        
-                                                                                        // 更新棋盘状态
-                                                                                        setBoard(tempBoard);
-                                                                                        setAnalysisPreviewIndex(seqIndex);
-                                                                                        
-                                                                                        // 重新评估局面并更新 EVALUATION 面板
-                                                                                        try {
-                                                                                            const nextTurn = (seqIndex + 1) % 2 === 0 ? turn : (turn === 'red' ? 'black' : 'red');
-                                                                                            const evaluation = await workerGetDetailedEval(tempBoard, nextTurn, false, analysisDepth);
-                                                                                            // 将评估结果转换为 moveEvaluation 期望的格式
-                                                                                            const formattedEvaluation = {
-                                                                                                pre: evaluation,
-                                                                                                post: evaluation,
-                                                                                                diff: {
-                                                                                                    red: {
-                                                                                                        total: 0,
-                                                                                                        material: 0,
-                                                                                                        position: 0,
-                                                                                                        safety: 0,
-                                                                                                        mobility: 0,
-                                                                                                        threat: 0
-                                                                                                    },
-                                                                                                    black: {
-                                                                                                        total: 0,
-                                                                                                        material: 0,
-                                                                                                        position: 0,
-                                                                                                        safety: 0,
-                                                                                                        mobility: 0,
-                                                                                                        threat: 0
-                                                                                                    }
-                                                                                                }
-                                                                                            };
-                                                                                            setMoveEvaluation(formattedEvaluation);
-                                                                                        } catch (evalError) {
-                                                                                            console.error('获取局面评估失败:', evalError);
-                                                                                        }
-                                                                                    }}
-                                                                                    className="hover:bg-amber-600/30 p-1 rounded transition-colors cursor-pointer"
-                                                                                >
-                                                                                    ({seqMove.from.r},{seqMove.from.c})→({seqMove.to.r},{seqMove.to.c})
-                                                                                </div>
-                                                                            );
-                                                                        })}
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        );
-                                                    })}
-                                                </div>
-                                            </div>
-                                    </div>
-                                )}
-                                
-                                {/* 对弈与分析共用 AI Bench；分析模式放在着法列表下方 */}
-                                {(isThinking || lastSearchBench) && (
-                                    <div className={`col-span-2 mt-2 mb-1 rounded-lg border border-stone-700 bg-stone-900/50 p-3 pb-4 font-mono text-xs ${isThinking ? 'text-amber-200/90' : 'text-stone-300'}`}>
-                                        <div className="space-y-1">
-                                            {((isThinking ? aiSearchDebug.rootMoves : lastSearchBench?.rootMoves) || 0) > 0 ? (
-                                                <div>Root: {isThinking ? aiSearchDebug.rootMoves : lastSearchBench?.rootMoves}</div>
-                                            ) : null}
-                                            {(isThinking ? aiSearchDebug.bestPreview : lastSearchBench?.bestPreview) ? (
-                                                <div className="truncate">
-                                                    PV: {isThinking ? aiSearchDebug.bestPreview : lastSearchBench?.bestPreview}
-                                                </div>
-                                            ) : null}
-                                            <div>
-                                                Depth: {isThinking
-                                                    ? `${Math.max(0, aiSearchDebug.completedDepth)}/${aiSearchDebug.targetDepth || (isAnalysisMode ? analysisDepth : playDepth)}`
-                                                    : `${lastSearchBench?.completedDepth ?? 0}/${lastSearchBench?.targetDepth ?? (isAnalysisMode ? analysisDepth : playDepth)}`}
-                                            </div>
-                                            <div className="grid grid-cols-2 gap-x-3 gap-y-1 lg:grid-cols-1">
-                                                {(isThinking ? aiSearchDebug.depthTimes : lastSearchBench?.depthTimes)?.map((t) => (
-                                                    <div key={t.depth}>d{t.depth} {formatBenchTime(t.ms)}</div>
-                                                ))}
-                                            </div>
-                                            {!isThinking && lastSearchBench && !lastSearchBench.depthTimes?.length ? (
-                                                <div>Time: {formatBenchTime(lastSearchBench.thinkingTime)}</div>
-                                            ) : null}
-                                        </div>
-                                    </div>
-                                )}
-
-                                {/* Try confirmation UI removed */}
-                                
-                            </div>
-                        )}
-
-
-
-                        
-
-                    </div>
-                    ) : isSetupMode ? (
-                        <div className="flex flex-col h-full animate-fadeIn">
-
-                            
-                            <DesktopSetupSupply
-                                playerColor={playerColor}
-                                topPanelColor={topPanelColor}
-                                topPanelPieces={topPanelPieces}
-                                bottomPanelPieces={bottomPanelPieces}
-                                material={material}
-                                recentlyCaptured={recentlyCaptured}
-                                onDragStart={handlePanelDragStart}
-                                onDropRed={handleDropOnRedPanel}
-                                onDropBlack={handleDropOnBlackPanel}
+                {!isReplaying && !isSetupMode ? (
+                    <div className="flex flex-col h-full">
+                        {activeTab === 'game' && (
+                            <GamePanel
+                                portrait={portrait}
+                                blackControls={blackPanelControls}
+                                redControls={redPanelControls}
+                                isAnalysisMode={isAnalysisMode}
+                                analysisMoves={analysisMoves}
+                                selectedAnalysisMove={selectedAnalysisMove}
+                                onSelectAnalysisMove={(index) => {
+                                    setSelectedAnalysisMove(index);
+                                    setAnalysisPreviewIndex(-1);
+                                }}
+                                onPreviewAnalysisMove={(seqIndex) => {
+                                    void updateAnalysisPreview(seqIndex);
+                                }}
+                                isThinking={isThinking}
+                                aiSearchDebug={aiSearchDebug}
+                                lastSearchBench={lastSearchBench}
+                                playDepth={playDepth}
+                                analysisDepth={analysisDepth}
                             />
-                            
-                            {/* 棋盒和按钮之间的间隔 */}
-                            <div className="h-4"></div>
-                            
-                            <div className="grid grid-cols-2 gap-2 mb-2">
-                                <label className="w-full cursor-pointer">
-                                    <input 
-                                        type="file" 
-                                        accept=".json" 
-                                        onChange={loadGame} 
-                                        className="hidden" 
-                                    />
-                                    <span style={getButtonStyle()} className="w-full py-1 px-2 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs">
-                                        <LoadIcon className="w-4 h-4" />
-                                        Load
-                                    </span>
-                                </label>
-                                <button 
-                                    onClick={saveGame} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <SaveIcon className="w-4 h-4" />
-                                    Save
-                                </button>
-                            </div>
-                            
-                            <div className="grid grid-cols-2 gap-2 mb-2">
-                                <button 
-                                    onClick={handleSwitchSide} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <ArrowPathIcon className="w-4 h-4" />
-                                    Switch
-                                </button>
-                                <button 
-                                    onClick={() => {
-                                        // Analysis按钮功能：分析当前的Setup局面做一次分析，然后填充到EVALUATION中
-                                        analyzeCurrentPosition();
-                                    }}
-                                    disabled={isAnalyzing}
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    {isAnalyzing ? (
-                                        <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
-                                    ) : (
-                                        <BarChartIcon className="w-4 h-4" />
-                                    )}
-                                    Analysis
-                                </button>
-                            </div>
-                            
-                            <div className="grid grid-cols-2 gap-2">
-                                <button 
-                                    onClick={async () => {
-                                        await exitSetupMode(); // 检查红帅和黑将
-                                        resetBoardIndicators();
-                                        setActiveTab('game');
-                                    }} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <PlayIcon className="w-4 h-4" />
-                                    Play
-                                </button>
-                                <button 
-                                    onClick={() => {
-                                        // Exit按钮功能：直接退出Setup标签返回Game标签，不调用exitSetupMode
-                                        resetBoardIndicators();
-                                        setActiveTab('game');
-                                        // 退出Setup模式状态
-                                        setIsSetupMode(false);
-                                        setGameOver(null);
-                                        // 清空棋局
-                                        setBoard(createInitialBoard());
-                                        setBoardHistory([createInitialBoard()]);
-                                        setMoveHistory([]);
-                                        setHasStarted(false);
-                                    }}
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs bg-red-600/80 hover:bg-red-500/80 border-red-500"
-                                >
-                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                                    </svg>
-                                    Exit
-                                </button>
-                            </div>
-                        </div>
-                    ) : (
-                        <div className="flex flex-col h-full animate-fadeIn">
-                             <div className="text-center mb-2">
-                                <div className="text-lg font-mono text-white">{replayIndex} <span className="text-stone-500 text-xs">/ {allReplayBoards.length - 1}</span></div>
-                            </div>
-                            
-                            {/* 棋谱着法和分析结果并排显示 */}
-                            <div className="flex gap-4 mb-3" style={{ height: '300px', width: '100%' }}>
-                                {/* 棋谱着法面板 - 左侧 */}
-                                <div className="flex-1 bg-stone-900/90 rounded-md border border-stone-700 p-2 overflow-x-auto text-xs whitespace-nowrap">
-                                    {replayNotation.length > 0 ? (
-                                        <div className="inline-flex flex-wrap">
-                                            {replayNotation.map((move, index) => (
-                                                <div
-                                                    key={index}
-                                                    className={`inline-block px-2 py-0.5 border border-stone-700/50 hover:bg-stone-700/30 transition-colors cursor-pointer mx-1 mb-1 ${replayIndex === index + 1 ? 'bg-amber-600/30 text-amber-300 font-bold' : ''}`}
-                                                    onClick={() => jumpReplay(index + 1)}
-                                                    style={{ fontFamily: 'monospace', fontSize: '0.7rem', whiteSpace: 'nowrap' }}
-                                                >
-                                                    {index + 1}.{move}
-                                                </div>
-                                            ))}
-                                        </div>
-                                    ) : (
-                                        <div className="text-stone-400 text-center py-5" style={{ fontSize: '0.7rem' }}>
-                                        </div>
-                                    )}
-                                </div>
-                                
-                                {/* 分析结果面板 - 右侧 */}
-                                <div className="flex-1 bg-stone-900/90 rounded-md border border-stone-700 p-2 overflow-y-auto text-xs">
-                                    {analysisMoves.length > 0 ? (
-                                        <div className="w-full h-full space-y-1 overflow-y-auto">
-                                            {analysisMoves.map((item, index) => {
-                                                return (
-                                                    <div 
-                                                        key={index}
-                                                        onClick={() => {
-                                                            if (selectedAnalysisMove === index) {
-                                                                setSelectedAnalysisMove(null);
-                                                                setAnalysisPreviewIndex(-1);
-                                                            } else {
-                                                                setSelectedAnalysisMove(index);
-                                                                setAnalysisPreviewIndex(-1);
-                                                            }
-                                                        }}
-                                                        className={`p-1 border rounded cursor-pointer ${selectedAnalysisMove === index ? 'bg-stone-700 border-stone-500' : 'bg-stone-800/50 border-stone-700'}`}
-                                                    >
-                                                        <div className="flex items-center whitespace-nowrap">
-                                                            <span className="text-stone-300 font-mono whitespace-nowrap">({index + 1})({Math.round(item.score)})</span>
-                                                        </div>
-                                                        {/* 显示着法序列 */}
-                                                        {selectedAnalysisMove === index && item.moveSequence.length > 0 && (
-                                                            <div className="mt-1 text-xs text-stone-400 font-mono">
-                                                                {item.moveSequence.map((seqMove, seqIndex) => (
-                                                                    <div
-                                                                        key={seqIndex}
-                                                                        onClick={(e) => {
-                                                                            e.stopPropagation();
-                                                                            void updateAnalysisPreview(seqIndex);
-                                                                        }}
-                                                                        className="hover:bg-amber-600/30 p-1 rounded transition-colors cursor-pointer"
-                                                                    >
-                                                                        ({seqMove.from.r},{seqMove.from.c})→({seqMove.to.r},{seqMove.to.c})
-                                                                    </div>
-                                                                ))}
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    ) : (
-                                        <div className="text-stone-400 text-center py-5" style={{ fontSize: '0.7rem' }}>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-                            
-                            {/* 按钮布局：第1排Load和Save，第2排Switch和Analysis，第3排Play和Exit */}
-                            <div className="grid grid-cols-2 gap-2 mb-2">
-                                <label className="w-full cursor-pointer">
-                                    <input 
-                                        type="file" 
-                                        accept=".json" 
-                                        onChange={loadGameRecord} 
-                                        className="hidden" 
-                                    />
-                                    <span style={getButtonStyle()} className="w-full py-1 px-2 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs">
-                                        <LoadIcon className="w-4 h-4" />
-                                        Load
-                                    </span>
-                                </label>
-                                <button 
-                                    onClick={saveGameRecord} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <SaveIcon className="w-4 h-4" />
-                                    Save
-                                </button>
-                            </div>
-                            
-                            <div className="grid grid-cols-2 gap-2 mb-2">
-                                <button 
-                                    onClick={handleSwitchSide} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <ArrowPathIcon className="w-4 h-4" />
-                                    Switch
-                                </button>
-                                <button 
-                                    onClick={analyzeCurrentPosition}
-                                    disabled={isAnalyzing}
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    {isAnalyzing ? (
-                                        <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
-                                    ) : (
-                                        <BarChartIcon className="w-4 h-4" />
-                                    )}
-                                    Analysis
-                                </button>
-                            </div>
-                            
-                            <div className="grid grid-cols-2 gap-2">
-                                <button 
-                                    onClick={() => {
-                                        playFromHere();
-                                        resetBoardIndicators();
-                                        setActiveTab('game');
-                                    }} 
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs"
-                                >
-                                    <PlayIcon className="w-4 h-4" />
-                                    Play
-                                </button>
-                                <button 
-                                    onClick={exitReplay}
-                                    style={getButtonStyle()}
-                                    className="w-full py-1 px-2 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs bg-red-600/80 hover:bg-red-500/80 border-red-500"
-                                >
-                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                                    </svg>
-                                    Exit
-                                </button>
-                            </div>
-                        </div>
-                    )}
+                        )}
+                    </div>
+                ) : isSetupMode ? (
+                    <SetupPanel
+                        playerColor={playerColor}
+                        topPanelColor={topPanelColor}
+                        topPanelPieces={topPanelPieces}
+                        bottomPanelPieces={bottomPanelPieces}
+                        material={material}
+                        recentlyCaptured={recentlyCaptured}
+                        isAnalyzing={isAnalyzing}
+                        onDragStart={handlePanelDragStart}
+                        onDropRed={handleDropOnRedPanel}
+                        onDropBlack={handleDropOnBlackPanel}
+                        onLoad={loadGame}
+                        onSave={saveGame}
+                        onSwitchSide={handleSwitchSide}
+                        onAnalysis={() => { void analyzeCurrentPosition(); }}
+                        onPlay={async () => {
+                            await exitSetupMode(); // 检查红帅和黑将
+                            resetBoardIndicators();
+                            setActiveTab('game');
+                        }}
+                        onExit={() => {
+                            // Exit按钮功能：直接退出Setup标签返回Game标签，不调用exitSetupMode
+                            resetBoardIndicators();
+                            setActiveTab('game');
+                            setIsSetupMode(false);
+                            setGameOver(null);
+                            setBoard(createInitialBoard());
+                            setBoardHistory([createInitialBoard()]);
+                            setMoveHistory([]);
+                            setHasStarted(false);
+                        }}
+                    />
+                ) : (
+                    <ReplayPanel
+                        replayIndex={replayIndex}
+                        replayLastIndex={allReplayBoards.length - 1}
+                        replayNotation={replayNotation}
+                        analysisMoves={analysisMoves}
+                        selectedAnalysisMove={selectedAnalysisMove}
+                        isAnalyzing={isAnalyzing}
+                        onJumpReplay={jumpReplay}
+                        onSelectAnalysisMove={(index) => {
+                            setSelectedAnalysisMove(index);
+                            setAnalysisPreviewIndex(-1);
+                        }}
+                        onPreviewAnalysisMove={(seqIndex) => {
+                            void updateAnalysisPreview(seqIndex);
+                        }}
+                        onLoad={loadGameRecord}
+                        onSave={() => { void saveGameRecord(); }}
+                        onSwitchSide={handleSwitchSide}
+                        onAnalysis={() => { void analyzeCurrentPosition(); }}
+                        onPlay={() => {
+                            playFromHere();
+                            resetBoardIndicators();
+                            setActiveTab('game');
+                        }}
+                        onExit={exitReplay}
+                    />
+                )}
                 </div>
             </div>
         </div>

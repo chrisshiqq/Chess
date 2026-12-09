@@ -26,9 +26,13 @@ export const searchContext = {
     reportSearchProgress: noopSearchProgress
 };
 
+// 关闭 LMR 时把最小深度设成搜索到不了的值，热路径不用多判断一个开关。
+const LMR_DISABLED_MIN_DEPTH = 0x7fffffff;
+
 export const configureSearch = ({
     profile = false,
     metrics = false,
+    lmrEnabled = true,
     lmrMinDepth = 3,
     lmrMinMove = 5,
     lmrMaxReduction = 2,
@@ -42,7 +46,7 @@ export const configureSearch = ({
 } = {}) => {
     searchProfile = !!profile;
     collectSearchMetrics = !!metrics;
-    searchLmrMinDepth = Math.max(2, lmrMinDepth | 0);
+    searchLmrMinDepth = lmrEnabled ? Math.max(2, lmrMinDepth | 0) : LMR_DISABLED_MIN_DEPTH;
     searchLmrMinMove = Math.max(2, lmrMinMove | 0);
     searchLmrMaxReduction = Math.max(1, lmrMaxReduction | 0);
     searchNmpMinDepth = Math.max(2, nmpMinDepth | 0);

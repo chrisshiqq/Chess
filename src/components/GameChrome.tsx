@@ -1,9 +1,10 @@
 import React, { memo, useState } from 'react';
-import { GameClockDisplay } from '../AppUI';
+import { GameClockDisplay } from './GameClock';
 import { Color, PieceType } from '../domain/types';
-import { PieceMaterial } from '../ui/types';
+import { getPanelButtonStyle, PieceMaterial } from '../ui/types';
 import { SidePanel } from './CapturedPiecesPanel';
 import { EvaluationPanel } from './EvaluationPanel';
+import { ArrowPathIcon, BarChartIcon, LoadIcon, PlayIcon, SaveIcon } from './Icons';
 
 export type GameTab = 'game' | 'replay' | 'setup' | 'settings' | 'stats';
 
@@ -234,3 +235,97 @@ export const DesktopSetupSupply = memo(({
             recentlyCaptured={recentlyCaptured} />
     </div>
 ));
+
+export const ModeActionGrid = memo(({
+    onLoad,
+    onSave,
+    onSwitchSide,
+    onAnalysis,
+    isAnalyzing,
+    onPlay,
+    onExit,
+}: {
+    onLoad: (e: React.ChangeEvent<HTMLInputElement>) => void;
+    onSave: () => void;
+    onSwitchSide: () => void;
+    onAnalysis: () => void;
+    isAnalyzing: boolean;
+    onPlay: () => void;
+    onExit: () => void;
+}) => {
+    const buttonStyle = getPanelButtonStyle();
+    const buttonClass =
+        'w-full py-1 px-2 disabled:opacity-50 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs';
+
+    return (
+        <>
+            <div className="grid grid-cols-2 gap-2 mb-2">
+                <label className="w-full cursor-pointer">
+                    <input
+                        type="file"
+                        accept=".json"
+                        onChange={onLoad}
+                        className="hidden"
+                    />
+                    <span style={buttonStyle} className={buttonClass}>
+                        <LoadIcon className="w-4 h-4" />
+                        Load
+                    </span>
+                </label>
+                <button
+                    onClick={onSave}
+                    style={buttonStyle}
+                    className={buttonClass}
+                >
+                    <SaveIcon className="w-4 h-4" />
+                    Save
+                </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 mb-2">
+                <button
+                    onClick={onSwitchSide}
+                    style={buttonStyle}
+                    className={buttonClass}
+                >
+                    <ArrowPathIcon className="w-4 h-4" />
+                    Switch
+                </button>
+                <button
+                    onClick={onAnalysis}
+                    disabled={isAnalyzing}
+                    style={buttonStyle}
+                    className={buttonClass}
+                >
+                    {isAnalyzing ? (
+                        <div className="w-4 h-4 border-2 border-stone-300 border-t-transparent rounded-full animate-spin"></div>
+                    ) : (
+                        <BarChartIcon className="w-4 h-4" />
+                    )}
+                    Analysis
+                </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+                <button
+                    onClick={onPlay}
+                    style={buttonStyle}
+                    className={buttonClass}
+                >
+                    <PlayIcon className="w-4 h-4" />
+                    Play
+                </button>
+                <button
+                    onClick={onExit}
+                    style={buttonStyle}
+                    className="w-full py-1 px-2 rounded-lg font-bold transition-[color,background-color,border-color,opacity,transform] flex flex-col items-center justify-center gap-1 border shadow-sm hover:opacity-80 active:scale-95 text-xs bg-red-600/80 hover:bg-red-500/80 border-red-500"
+                >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                    Exit
+                </button>
+            </div>
+        </>
+    );
+});

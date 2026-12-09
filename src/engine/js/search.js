@@ -4679,7 +4679,8 @@ const searchBestMove = (
         VALUE_WEIGHTS.position,
         VALUE_WEIGHTS.threat,
         VALUE_WEIGHTS.safety,
-        VALUE_WEIGHTS.mobility
+        VALUE_WEIGHTS.mobility,
+        searchLmrMinDepth
       ].join(':');
   transpositionTable.beginSearch(
     true,

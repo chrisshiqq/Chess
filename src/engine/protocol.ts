@@ -18,6 +18,7 @@ export interface SearchOptions {
   excludedRootMoves?: Move[];
   profile?: boolean;
   metrics?: boolean;
+  lmrEnabled?: boolean;
   lmrMinDepth?: number;
   lmrMinMove?: number;
   lmrMaxReduction?: number;
