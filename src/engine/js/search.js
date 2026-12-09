@@ -3556,7 +3556,7 @@ const childBoardHash = (boardHash, from, to, moverCode, capturedCode) => {
 };
 
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 activeSearchPieceState 已绑定 board）
-const evaluateLeaf = (pieceState, sideToMove) => {
+const evaluateLeaf = (pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
     const stateCodes = pieceState.slotCodes;
     const materialValues = pieceState.materialValues;
@@ -3572,10 +3572,7 @@ const evaluateLeaf = (pieceState, sideToMove) => {
     const blackPalaceAttack = leafPalaceAttack[1];
     const redPalaceAttack = leafPalaceAttack[0];
     // 攻击方一定是目标的对方，净威胁按目标颜色记号即可，不必再去读攻击方的棋子码。
-    // 将军直接按目标颜色记号；其余威胁按被攻击方分两组累计，循环后再按轮到谁走折算。
     let netThreat = 0;
-    let redSum = 0, redMax = 0, redSecond = 0;
-    let blackSum = 0, blackMax = 0, blackSecond = 0;
     const threatStart = searchProfile ? performance.now() : 0;
     let attackedTargets = scratchLeafAttackedTargetMask >>> 0;
     while (attackedTargets !== 0) {
@@ -3604,29 +3601,8 @@ const evaluateLeaf = (pieceState, sideToMove) => {
                 if (seeScore > 0) threatValue = seeScore >> 1;
             }
         }
-        if ((targetCode & 7) === 1) {
-            if (targetCode < 8) netThreat -= threatValue;
-            else netThreat += threatValue;
-        } else if (threatValue !== 0) {
-            if (targetCode < 8) {
-                redSum += threatValue;
-                if (threatValue > redMax) { redSecond = redMax; redMax = threatValue; }
-                else if (threatValue > redSecond) redSecond = threatValue;
-            } else {
-                blackSum += threatValue;
-                if (threatValue > blackMax) { blackSecond = blackMax; blackMax = threatValue; }
-                else if (threatValue > blackSecond) blackSecond = threatValue;
-            }
-        }
-    }
-    // 攻击方先走：最大的一笔可以立刻兑现，其余折半。
-    // 被攻击方先走：能先化解最大的一笔，第二大的才是实际损失，其余折半。
-    if (sideToMove === SIDE_RED) {
-        netThreat += blackMax + ((blackSum - blackMax) >> 1);
-        netThreat -= redSecond + ((redSum - redMax - redSecond) >> 1);
-    } else {
-        netThreat -= redMax + ((redSum - redMax) >> 1);
-        netThreat += blackSecond + ((blackSum - blackMax - blackSecond) >> 1);
+        if (targetCode < 8) netThreat -= threatValue;
+        else netThreat += threatValue;
     }
     if (searchProfile) perfStats.leafTacticalMs += performance.now() - threatStart;
 
@@ -3698,13 +3674,9 @@ const evaluateLeaf = (pieceState, sideToMove) => {
     return activeSearchInitiator === SIDE_RED ? netTotal : -netTotal;
 };
 
-// 威胁项取决于轮到谁走，同一盘面两种行棋方各占一个缓存键。
-const EVAL_BLACK_TO_MOVE_KEY = 0x9E3779B9 | 0;
-
 // 搜索用净分：完整形势评估（关系/威胁/安全/机动），仅跳过终局着法枚举；带 Zobrist 缓存
-const staticSearchEval = (boardHash, state, sideToMove) => {
-    const cacheKey = boardHash ^ zobristHasher.evalInitiatorKeys[activeSearchInitiator] ^
-        (sideToMove === SIDE_RED ? 0 : EVAL_BLACK_TO_MOVE_KEY);
+const staticSearchEval = (boardHash, state) => {
+    const cacheKey = boardHash ^ zobristHasher.evalInitiatorKeys[activeSearchInitiator];
     const verificationKey = state.evalVerificationHash;
     const combinedKey = cacheKey ^ verificationKey;
     const cacheSlot = (cacheKey >>> 0) & EVAL_CACHE_MASK;
@@ -3715,7 +3687,7 @@ const staticSearchEval = (boardHash, state, sideToMove) => {
         return evalCacheValues[cacheSlot];
     }
     if (collectSearchMetrics) perfStats.staticEvalCacheMisses++;
-    const net = evaluateLeaf(state, sideToMove);
+    const net = evaluateLeaf(state);
     evalCacheGenerations[cacheSlot] = evalCacheGeneration;
     evalCacheKeys[cacheSlot] = combinedKey;
     evalCacheValues[cacheSlot] = net;
@@ -4050,7 +4022,7 @@ const quiescence = (
     }
     let standPat;
     if (!knownInCheck) {
-        standPat = staticSearchEval(boardHash, state, currentPlayer);
+        standPat = staticSearchEval(boardHash, state);
         if (maximizing) {
             if (standPat >= beta) return standPat;
             if (standPat > alpha) alpha = standPat;
@@ -4160,7 +4132,7 @@ const quiescence = (
         // 下一层已到静搜终点且未被将时，递归入口只会静态评估后返回。
         // 被将仍须递归搜索全部解将。
         const value = qsDepth <= 1 && !childInCheck
-            ? staticSearchEval(nextHash, state, nextPlayer)
+            ? staticSearchEval(nextHash, state)
             : quiescence(
                 alpha, beta, nextPlayer, qsDepth - 1,
                 nextHash, qsPly + 1, childInCheck
