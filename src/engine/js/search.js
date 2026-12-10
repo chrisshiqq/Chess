@@ -218,10 +218,12 @@ const createEmptySearchPieceState = () => ({
     redRowOccupancy: new Uint16Array(ROWS),
     blackRowOccupancy: new Uint16Array(ROWS),
     slotCodes: new Uint8Array(32),
+    slotMaterial: new Int16Array(32),
     slotToSquare: new Uint8Array(32),
     redAliveMask: 0,
     blackAliveMask: 0,
     nullMoveMaterialMask: 0,
+    generalSlotMask: 0,
     materialValues: searchMaterialTable('mid'),
     netMaterial: 0,
     netPosition: 0,
@@ -239,6 +241,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     const redRowOccupancy = state.redRowOccupancy;
     const blackRowOccupancy = state.blackRowOccupancy;
     const slotCodes = state.slotCodes;
+    const slotMaterial = state.slotMaterial;
     const slotToSquare = state.slotToSquare;
     const materialValues = searchMaterialTable(gameStage);
     squareToSlot.fill(-1);
@@ -248,6 +251,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     redRowOccupancy.fill(0);
     blackRowOccupancy.fill(0);
     slotCodes.fill(0);
+    slotMaterial.fill(0);
     slotToSquare.fill(0);
     state.materialValues = materialValues;
     let slotCount = 0;
@@ -259,6 +263,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     let redAliveMask = 0;
     let blackAliveMask = 0;
     let nullMoveMaterialMask = 0;
+    let generalSlotMask = 0;
     for (let r = 0; r < ROWS; r++) {
         for (let c = 0; c < COLS; c++) {
             const code = cellToSearchCode(board[r][c]);
@@ -278,6 +283,9 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
                 nullMoveMaterialMask = (nullMoveMaterialMask | slotBit) >>> 0;
             }
             const materialValue = materialValues[pieceType];
+            // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
+            slotMaterial[slot] = materialValue;
+            if (pieceType === 1) generalSlotMask |= slotBit;
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
                 if (pieceType === 1) redGeneralSq = sq;
@@ -298,6 +306,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.redAliveMask = redAliveMask;
     state.blackAliveMask = blackAliveMask;
     state.nullMoveMaterialMask = nullMoveMaterialMask;
+    state.generalSlotMask = generalSlotMask;
     state.netMaterial = netMaterial;
     state.netPosition = netPosition;
     state.redGeneralSq = redGeneralSq;
@@ -3555,11 +3564,45 @@ const childBoardHash = (boardHash, from, to, moverCode, capturedCode) => {
         ZOBRIST_BY_PIECE_SQUARE[(capturedCode << 7) | to];
 };
 
+// 叶评估用的交换计算：双方都按子力从小到大出子。攻防掩码已经给出参与的槽位，
+// 按槽位直接取子力，不必先解码兵种再逐类计数。结果与 calculateStaticExchangeScore 相同。
+let scratchSeeTakenBit = 0;
+const takeLowestSlotMaterial = (mask, slotMaterial) => {
+    let bestBit = mask & -mask;
+    let best = slotMaterial[31 - Math.clz32(bestBit)];
+    mask ^= bestBit;
+    while (mask !== 0) {
+        const bit = mask & -mask;
+        mask ^= bit;
+        const value = slotMaterial[31 - Math.clz32(bit)];
+        if (value < best) {
+            best = value;
+            bestBit = bit;
+        }
+    }
+    scratchSeeTakenBit = bestBit;
+    return best;
+};
+
+const calculateSlotExchangeScore = (targetValue, attackers, guards, slotMaterial) => {
+    let score = targetValue;
+    while (attackers !== 0 && guards !== 0) {
+        const attackerValue = takeLowestSlotMaterial(attackers, slotMaterial);
+        attackers ^= scratchSeeTakenBit;
+        const guardValue = takeLowestSlotMaterial(guards, slotMaterial);
+        guards ^= scratchSeeTakenBit;
+        score -= attackerValue;
+        if (attackers !== 0) score += guardValue;
+    }
+    return score;
+};
+
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 activeSearchPieceState 已绑定 board）
 const evaluateLeaf = (pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
-    const stateCodes = pieceState.slotCodes;
-    const materialValues = pieceState.materialValues;
+    const slotMaterial = pieceState.slotMaterial;
+    const generalSlots = pieceState.generalSlotMask;
+    const redAlive = pieceState.redAliveMask | 0;
     const squareCodes = pieceState.squareCodes;
     const aliveMask = (pieceState.redAliveMask | pieceState.blackAliveMask) >>> 0;
 
@@ -3581,27 +3624,24 @@ const evaluateLeaf = (pieceState) => {
         attackedTargets ^= targetBit;
         const attackers = attackBySlot[targetSlot] >>> 0;
         const firstBit = attackers & -attackers;
-        const targetCode = stateCodes[targetSlot];
         let threatValue = 0;
-        if ((targetCode & 7) === 1) {
+        if (targetBit & generalSlots) {
             threatValue = checkBonus;
         } else {
-            const targetValue = materialValues[targetCode & 7];
+            const targetValue = slotMaterial[targetSlot];
             const guards = guardBySlot[targetSlot] >>> 0;
             if (guards === 0) {
                 threatValue = targetValue;
             } else if (attackers === (firstBit >>> 0)) {
                 const seeScore = targetValue -
-                    materialValues[stateCodes[31 - Math.clz32(firstBit)] & 7];
+                    slotMaterial[31 - Math.clz32(firstBit)];
                 if (seeScore > 0) threatValue = seeScore >> 1;
             } else {
-                const seeScore = calculateStaticExchangeScore(
-                    targetValue, attackers, guards, stateCodes, materialValues
-                );
+                const seeScore = calculateSlotExchangeScore(targetValue, attackers, guards, slotMaterial);
                 if (seeScore > 0) threatValue = seeScore >> 1;
             }
         }
-        if (targetCode < 8) netThreat -= threatValue;
+        if (targetBit & redAlive) netThreat -= threatValue;
         else netThreat += threatValue;
     }
     if (searchProfile) perfStats.leafTacticalMs += performance.now() - threatStart;
@@ -3917,8 +3957,7 @@ const emitCapturesFromLeafRelations = (moves, currentPlayer, pieceState) => {
     if (searchProfile) perfStats.emitCapturesFromRelCount++;
     const enemyMask = currentPlayer === SIDE_RED ? pieceState.blackAliveMask : pieceState.redAliveMask;
     const slotToSquare = pieceState.slotToSquare;
-    const slotCodes = pieceState.slotCodes;
-    const materialValues = pieceState.materialValues;
+    const slotMaterial = pieceState.slotMaterial;
     const attackBySlot = scratchLeafAttackBySlot;
 
     // Leaf attack masks contain only opponents of their target.
@@ -3931,14 +3970,14 @@ const emitCapturesFromLeafRelations = (moves, currentPlayer, pieceState) => {
         // These values are shared by every attacker of this target. Keep the
         // inner loop focused on attacker-specific state and move emission.
         const toSq = slotToSquare[targetSlot];
-        const victimScore = materialValues[slotCodes[targetSlot] & 7] * 16;
+        const victimScore = slotMaterial[targetSlot] * 16;
         let attackerMask = attackBySlot[targetSlot];
         while (attackerMask !== 0) {
             const attackerBit = attackerMask & -attackerMask;
             attackerMask ^= attackerBit;
             const attackerSlot = 31 - Math.clz32(attackerBit);
             const fromSq = slotToSquare[attackerSlot];
-            const moverValue = materialValues[slotCodes[attackerSlot] & 7];
+            const moverValue = slotMaterial[attackerSlot];
             captureSortScoreScratch[count] = victimScore - moverValue;
             moves[count++] = (fromSq << 7) | toSq;
         }
@@ -3961,14 +4000,12 @@ const maxQuiescenceVictimValue = (state, currentPlayer) => {
         : state.redAliveMask;
     let attacked = (scratchLeafAttackedTargetMask & enemyAliveMask) >>> 0;
     if (attacked === 0) return 0;
-    const slotCodes = state.slotCodes;
-    const materialValues = state.materialValues;
+    const slotMaterial = state.slotMaterial;
     let maxVictim = 0;
     while (attacked !== 0) {
         const bit = attacked & -attacked;
         attacked ^= bit;
-        const code = slotCodes[31 - Math.clz32(bit)];
-        const value = materialValues[code & 7];
+        const value = slotMaterial[31 - Math.clz32(bit)];
         if (value > maxVictim) maxVictim = value;
     }
     return maxVictim;
