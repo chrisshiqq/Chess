@@ -722,6 +722,7 @@ const sortMovePriorityScratch = new Int8Array(MOVE_LIST_CAPACITY);
 // 分数 = 历史分（本身就存在 Int32Array 里）加上至多十几万的吃子/杀手加分，Int32 放得下。
 const sortMoveScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
 const captureSortScoreScratch = new Int32Array(MOVE_LIST_CAPACITY);
+const captureOrderKeyScratch = new Int32Array(MOVE_LIST_CAPACITY);
 
 // 未将军：吃子(MVV-LVA, pri=2)、killer quiet(pri=2)、history。被将：吃子(pri=2)、走将(pri=3)。
 // 同一 priority 组内按 score 降序；killer 加分(8000/7000)远大于吃子(MVV-LVA 最大~1440)，
@@ -3754,16 +3755,33 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
             moves, slotToSquare[slot], slotCodes[slot], pieceState
         );
     }
+    // 这条路径只在评估缓存命中、没有叶关系可用时走。把结果排成
+    // emitCapturesFromLeafRelations 的产出顺序（被吃子槽位升序，再攻击子槽位升序），
+    // 之后的稳定排序就给出同一个吃子顺序，搜索树不再取决于评估缓存是否命中。
     const count = scratchMoveCount;
     if (count > 1) {
-        // 同分时沿用叶关系的产出顺序：目标槽位升序，再按攻击方槽位升序。
-        // 两个槽位各占 5 位，MVV-LVA 每差 1 分就能盖过槽位差。
         const squareToSlot = pieceState.squareToSlot;
+        const keys = captureOrderKeyScratch;
         const scores = captureSortScoreScratch;
         for (let i = 0; i < count; i++) {
             const move = moves[i];
-            const order = (squareToSlot[move & MOVE_TO_MASK] << 5) | squareToSlot[move >>> 7];
-            scores[i] = (scores[i] << 10) - order;
+            keys[i] = (squareToSlot[move & MOVE_TO_MASK] << 5) | squareToSlot[move >>> 7];
+        }
+        for (let i = 1; i < count; i++) {
+            const key = keys[i];
+            if (keys[i - 1] < key) continue;
+            const move = moves[i];
+            const score = scores[i];
+            let j = i - 1;
+            while (j >= 0 && keys[j] > key) {
+                keys[j + 1] = keys[j];
+                moves[j + 1] = moves[j];
+                scores[j + 1] = scores[j];
+                j--;
+            }
+            keys[j + 1] = key;
+            moves[j + 1] = move;
+            scores[j + 1] = score;
         }
     }
     if (searchProfile) perfStats.captureGenMs += performance.now() - __t0;
