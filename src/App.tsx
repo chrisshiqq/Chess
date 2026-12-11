@@ -11,15 +11,16 @@ import { LobbyScreen, type LocalPlayMode } from './components/LobbyScreen';
 import type { PeerSession } from './net/PeerSession';
 import { generateRoomCode } from './net/roomCode';
 import type { AppScreen, ConnectionStatus, NetMessage, OnlineSessionInfo } from './net/types';
+import { generatePositionHash } from './domain/position-hash.js';
 import {
-    generatePositionHash,
     isReplyingToOpponentInitiative,
     violatesRepeatedCheckCycle,
     type PositionHistoryEntry
 } from './domain/repetition';
 import ChessWorker from '@chess-worker';
 import { Board, Color, Position, Move, PieceType, Piece, GameStatusResult, CompactBoard } from './domain/types';
-import { decodeAnalysisMoves, decodeBoard, decodeMove, decodeMoves, encodeBoard, previewMove } from './engine/codec';
+import { decodeAnalysisMoves, decodeBoard, decodeMove, decodeMoves, previewMove } from './engine/codec';
+import { encodeBoardToSearchCodes } from './engine/js/piece-code.js';
 import type {
     AiSearchDebugState,
     AnalysisMoveItem,
@@ -145,11 +146,6 @@ const createInitialBoard = (): Board => {
 const createEmptyBoard = (): Board => {
     return Array(ROWS).fill(null).map(() => Array(COLS).fill(null));
 };
-
-// 棋谱/存档局面：与搜索码相同，0 空，红 1–7，黑 9–15
-const boardToCompactFormat = (board: Board): CompactBoard => encodeBoard(board);
-
-const compactFormatToBoard = (compactBoard: CompactBoard): Board => decodeBoard(compactBoard);
 
 // 音效数据 - 使用 Web Audio API 生成
 const generateTone = (frequency: number, duration: number, type: OscillatorType = 'sine'): string => {
@@ -674,7 +670,7 @@ const App: React.FC = () => {
     const workerGetValidMoves = useRef((board: Board, pos: Position, requestId?: string): Promise<Position[]> => {
         const worker = workerRef.current;
         if (!worker) return Promise.reject(new Error('Worker not initialized'));
-        return requestWorker(worker, 'getValidMoves', { board: encodeBoard(board), pos }, 'validMoves', data => data.moves, 1000, requestId)
+        return requestWorker(worker, 'getValidMoves', { board: encodeBoardToSearchCodes(board), pos }, 'validMoves', data => data.moves, 1000, requestId)
             .catch(error => {
                 if (error instanceof Error && error.message === 'getValidMoves timeout') {
                     console.warn('⚠️ workerGetValidMoves timeout, returning empty moves');
@@ -691,7 +687,7 @@ const App: React.FC = () => {
         return requestWorker(
             worker,
             'evaluateBoard',
-            { board: encodeBoard(board), turn, isReplay, depth: depthOverride ?? playDepth },
+            { board: encodeBoardToSearchCodes(board), turn, isReplay, depth: depthOverride ?? playDepth },
             'detailedEvaluation',
             data => data.evaluation
         );
@@ -710,7 +706,7 @@ const App: React.FC = () => {
         return requestWorker(
             worker,
             'inspectSquare',
-            { board: encodeBoard(board), pos, turn, needMoves },
+            { board: encodeBoardToSearchCodes(board), pos, turn, needMoves },
             'squareInspected',
             data => ({
                 moves: data.moves || [],
@@ -725,7 +721,7 @@ const App: React.FC = () => {
     const workerCheckGameState = useRef((board: Board, turn: Color): Promise<GameStatusResult> => {
         const worker = workerRef.current;
         if (!worker) return Promise.reject(new Error('Worker not initialized'));
-        return requestWorker(worker, 'checkGameState', { board: encodeBoard(board), turn }, 'gameState', data => data.state)
+        return requestWorker(worker, 'checkGameState', { board: encodeBoardToSearchCodes(board), turn }, 'gameState', data => data.state)
             .catch(error => {
                 if (error instanceof Error && error.message === 'checkGameState timeout') {
                     console.warn('⚠️ workerCheckGameState timeout, worker busy');
@@ -738,7 +734,7 @@ const App: React.FC = () => {
     const workerIsCheck = useRef((board: Board, color: Color): Promise<boolean> => {
         const worker = workerRef.current;
         if (!worker) return Promise.reject(new Error('Worker not initialized'));
-        return requestWorker(worker, 'isCheck', { board: encodeBoard(board), color }, 'check', data => data.isCheck)
+        return requestWorker(worker, 'isCheck', { board: encodeBoardToSearchCodes(board), color }, 'check', data => data.isCheck)
             .catch(error => {
                 if (error instanceof Error && error.message === 'isCheck timeout') {
                     console.warn('⚠️ workerIsCheck timeout, worker busy');
@@ -1436,7 +1432,7 @@ const App: React.FC = () => {
             worker.postMessage({
                 type: 'SEARCH',
                 payload: {
-                    board: encodeBoard(currentBoard),
+                    board: encodeBoardToSearchCodes(currentBoard),
                     turn: currentTurn,
                     depth: searchDepth,
                     randomness,
@@ -2684,7 +2680,7 @@ const App: React.FC = () => {
         // 对于单纯的局面文件，notation为空字符串
         const gameData = {
             notation: '', // 空棋谱，表示只有初始局面
-            initialBoard: boardToCompactFormat(board), // 使用紧凑格式保存初始局面
+            initialBoard: encodeBoardToSearchCodes(board), // 使用紧凑格式保存初始局面
             skin: skin,
             material: material,
             timestamp: new Date().toISOString(),
@@ -2754,7 +2750,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                             gameData.initialBoard.length === ROWS && 
                             gameData.initialBoard.every((row: unknown) => Array.isArray(row) && row.length === COLS && row.every((item: unknown) => typeof item === 'number'))) {
                             // 是紧凑格式，转换为标准棋盘格式
-                            startBoard = compactFormatToBoard(gameData.initialBoard as CompactBoard);
+                            startBoard = decodeBoard(gameData.initialBoard as CompactBoard);
                         } else {
                             // 是传统格式，直接使用
                             startBoard = gameData.initialBoard as Board;
@@ -3227,7 +3223,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                 workerRef.current.postMessage({
                     type: 'SEARCH',
                     payload: {
-                    board: encodeBoard(currentBoard),
+                    board: encodeBoardToSearchCodes(currentBoard),
                     turn: currentTurn,
                     depth: searchDepth,
                     randomness: config.randomness,
@@ -3498,7 +3494,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         return requestWorker(
             worker,
             'movesToNotation',
-            { boardHistory: boardHistory.map(encodeBoard), moveHistory },
+            { boardHistory: boardHistory.map(encodeBoardToSearchCodes), moveHistory },
             'notation',
             data => data.notation,
             5000
@@ -3549,7 +3545,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             
             // 如果不是默认初始局面，保存初始局面信息，使用紧凑格式
             if (!isDefaultBoard) {
-                gameData.initialBoard = boardToCompactFormat(startBoard);
+                gameData.initialBoard = encodeBoardToSearchCodes(startBoard);
             }
 
             // 将棋局数据转换为JSON字符串，自定义格式确保initialBoard为10行9列
@@ -3598,7 +3594,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         return requestWorker(
             worker,
             'notationToMoves',
-            { notation: notationArray, initialBoard: initialBoard ? encodeBoard(initialBoard) : undefined },
+            { notation: notationArray, initialBoard: initialBoard ? encodeBoardToSearchCodes(initialBoard) : undefined },
             'moves',
             data => data.moves,
             5000
@@ -3657,7 +3653,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                         gameData.initialBoard.length === ROWS && 
                         gameData.initialBoard.every((row: unknown) => Array.isArray(row) && row.length === COLS && row.every((item: unknown) => typeof item === 'number'))) {
                         // 是紧凑格式，转换为标准棋盘格式
-                        startBoard = compactFormatToBoard(gameData.initialBoard as CompactBoard);
+                        startBoard = decodeBoard(gameData.initialBoard as CompactBoard);
                     } else {
                         // 是传统格式，直接使用
                         startBoard = gameData.initialBoard as Board;
@@ -3976,7 +3972,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             workerRef.current.postMessage({
                 type: 'SEARCH',
                 payload: {
-                    board: encodeBoard(board),
+                    board: encodeBoardToSearchCodes(board),
                     turn: currentTurn,
                     depth: analysisDepth,
                     randomness: DIFFICULTIES[difficulty].randomness,

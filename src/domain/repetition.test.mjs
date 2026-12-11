@@ -6,17 +6,8 @@ const repetition = await import('./repetition.ts');
 
 const emptyBoard = () => Array.from({ length: 10 }, () => Array(9).fill(null));
 
-test('repetition domain uses the shared position hash implementation', () => {
-  const board = emptyBoard();
-  board[0][0] = { type: 'chariot', color: 'red' };
-  assert.equal(
-    repetition.generatePositionHash(board, 'black'),
-    positionHash.generatePositionHash(board, 'black')
-  );
-});
-
 test('position hash distinguishes every piece identity component', () => {
-  assert.equal(typeof repetition.generatePositionHash, 'function');
+  assert.equal(typeof positionHash.generatePositionHash, 'function');
 
   const redChariot = emptyBoard();
   redChariot[0][0] = { type: 'chariot', color: 'red' };
@@ -25,10 +16,10 @@ test('position hash distinguishes every piece identity component', () => {
   const blackChariot = emptyBoard();
   blackChariot[0][0] = { type: 'chariot', color: 'black' };
 
-  const chariotHash = repetition.generatePositionHash(redChariot, 'red');
-  assert.notEqual(chariotHash, repetition.generatePositionHash(redCannon, 'red'));
-  assert.notEqual(chariotHash, repetition.generatePositionHash(blackChariot, 'red'));
-  assert.notEqual(chariotHash, repetition.generatePositionHash(redChariot, 'black'));
+  const chariotHash = positionHash.generatePositionHash(redChariot, 'red');
+  assert.notEqual(chariotHash, positionHash.generatePositionHash(redCannon, 'red'));
+  assert.notEqual(chariotHash, positionHash.generatePositionHash(blackChariot, 'red'));
+  assert.notEqual(chariotHash, positionHash.generatePositionHash(redChariot, 'black'));
 });
 
 test('all piece type and color combinations have unique position hashes', () => {
@@ -40,14 +31,14 @@ test('all piece type and color combinations have unique position hashes', () => 
     for (const type of types) {
       const board = emptyBoard();
       board[0][0] = { type, color };
-      hashes.push(repetition.generatePositionHash(board, 'red'));
+      hashes.push(positionHash.generatePositionHash(board, 'red'));
     }
   }
   assert.equal(new Set(hashes).size, hashes.length);
 });
 
 test('position hash keeps the turn suffix used by repetition history', () => {
-  const hash = repetition.generatePositionHash(emptyBoard(), 'black');
+  const hash = positionHash.generatePositionHash(emptyBoard(), 'black');
   assert.equal(hash.slice(hash.lastIndexOf('/') + 1), 'black');
 });
 
