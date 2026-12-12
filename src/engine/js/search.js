@@ -648,7 +648,7 @@ const moveResolvesKnownChecks = (fromSq, toSq, generalSq, checkInfo) => {
 const moveReceivesCheck = (pieceState, color, fromSq, toSq, wasInCheck, checkInfo) => {
     const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
     if (!wasInCheck) {
-        if (generalSq === toSq) return isKingInCheckAtSquare(pieceState, color, generalSq);
+        if (generalSq === toSq) return isKingInCheckFromState(pieceState, color);
         // 起点、落点都不与将同线，且起点不是马腿位：不可能暴露己方将。
         const relBase = generalSq * REL_SQUARES;
         if ((SEARCH_GENERAL_REL[relBase + fromSq] |
@@ -660,13 +660,13 @@ const moveReceivesCheck = (pieceState, color, fromSq, toSq, wasInCheck, checkInf
         );
     }
     if (checkInfo && checkInfo.count > 0) {
-        if (generalSq === toSq) return isKingInCheckAtSquare(pieceState, color, generalSq);
+        if (generalSq === toSq) return isKingInCheckFromState(pieceState, color);
         if (!moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) return true;
         return moveTouchesLineOrUnblockedHorseCheck(
             pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
         );
     }
-    return isKingInCheckAtSquare(pieceState, color, generalSq);
+    return isKingInCheckFromState(pieceState, color);
 };
 
 // generateCheckEvasions 已确认该非将帅着法能解除所有已知将军；这里只检查走子后新暴露的攻击。
@@ -2000,6 +2000,7 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
+                if (collectSearchMetrics) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 if (isRed) redMobility += mobilityValue;
                 else blackMobility += mobilityValue;
                 break;
@@ -2023,6 +2024,7 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
+                if (collectSearchMetrics) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 if (isRed) redMobility += mobilityValue;
                 else blackMobility += mobilityValue;
                 break;
@@ -2071,6 +2073,7 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                     }
                 }
                 mobilityValue = openCount - occupied;
+                if (collectSearchMetrics) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 if (isRed) redMobility += mobilityValue;
                 else blackMobility += mobilityValue;
                 break;
@@ -2350,6 +2353,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     pairs[20] = 0; pairs[21] = 0; pairs[22] = 0; pairs[23] = 0;
     pairs[24] = 0; pairs[25] = 0; pairs[26] = 0; pairs[27] = 0;
     pairs[28] = 0; pairs[29] = 0; pairs[30] = 0; pairs[31] = 0;
+    const countPalaceMobility = collectSearchMetrics && !snapshot;
     let redMobility = 0;
     let blackMobility = 0;
     let redPalace = 0;
@@ -2388,6 +2392,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 5: {
@@ -2405,6 +2410,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = destEnd - destStart - occupied;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 7: {
@@ -2441,6 +2447,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     }
                 }
                 mobilityValue = openCount - occupied;
+                if (countPalaceMobility) perfStats.palaceMobilityAddsSaved += mobilityValue;
                 break;
             }
             case 3: {
@@ -2700,6 +2707,18 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
         palaceSources ^= bit;
         const slot = 31 - Math.clz32(bit);
         scratchLeafPalaceAttack[pieceState.slotCodes[slot] >>> 3] |= frame.palace[slot];
+    }
+    if (collectSearchMetrics) {
+        // 将/象/士的机动力直接取自检查点、没有重算的部分。
+        let saved = 0;
+        for (let bits = keep; bits; ) {
+            const bit = bits & -bits;
+            bits ^= bit;
+            const slot = 31 - Math.clz32(bit);
+            const type = pieceState.slotCodes[slot] & 7;
+            if (type === 1 || type === 4 || type === 5) saved += frame.mobility[slot];
+        }
+        perfStats.palaceMobilityAddsSaved += saved;
     }
     if (searchProfile) perfStats.leafRelationsMs += performance.now() - relationStart;
     leafRelationScratchFresh = true;
@@ -3037,8 +3056,9 @@ const collectCheckersFromState = (state, color, out) => {
 };
 
 // 占位表将军检测：occupancy 查车/将/炮，再查马和兵。白脸将算第一子为敌将。
-const isKingInCheckAtSquare = (state, color, generalSq) => {
+const isKingInCheckFromState = (state, color) => {
     const ownIsRed = color === SIDE_RED;
+    const generalSq = ownIsRed ? state.redGeneralSq : state.blackGeneralSq;
     const squareCodes = state.squareCodes;
     const enemyIsRed = !ownIsRed;
     const gr = SQ_ROW[generalSq];
@@ -3116,10 +3136,6 @@ const isKingInCheckAtSquare = (state, color, generalSq) => {
     return false;
 };
 
-const isKingInCheckFromState = (state, color) => isKingInCheckAtSquare(
-    state, color, color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq
-);
-
 // 已 make：增量判断本步是否将军。先按将线/马位腿/兵位快速否证。
 const moveGivesCheck = (state, checkedColor, fromSq, toSq) => {
     const checkedIsRed = checkedColor === SIDE_RED;
@@ -3196,6 +3212,11 @@ let perfStats = {
     quiescenceCaptureMoves: 0,
     quiescenceDeltaPruned: 0,
     quiescenceDeltaLayers: 0,
+    qsCaptureSortSkipped: 0,
+    qsCaptureSortRan: 0,
+    palaceMobilityAddsSaved: 0,
+    safetyWordSkips: 0,
+    safetyDestsSkipped: 0,
     staticEvalCacheHits: 0,
     staticEvalCacheMisses: 0,
     evaluateBoardMs: 0,
@@ -3229,6 +3250,11 @@ const resetPerfStats = () => {
     perfStats.quiescenceCaptureMoves = 0;
     perfStats.quiescenceDeltaPruned = 0;
     perfStats.quiescenceDeltaLayers = 0;
+    perfStats.qsCaptureSortSkipped = 0;
+    perfStats.qsCaptureSortRan = 0;
+    perfStats.palaceMobilityAddsSaved = 0;
+    perfStats.safetyWordSkips = 0;
+    perfStats.safetyDestsSkipped = 0;
     perfStats.staticEvalCacheHits = 0;
     perfStats.staticEvalCacheMisses = 0;
     perfStats.evaluateBoardMs = 0;
@@ -3288,6 +3314,13 @@ const snapshotPerfStats = () => {
         quiescenceCaptureMoves: perfStats.quiescenceCaptureMoves,
         quiescenceDeltaPruned: perfStats.quiescenceDeltaPruned,
         quiescenceDeltaLayers: perfStats.quiescenceDeltaLayers,
+        workSaved: collectSearchMetrics ? {
+            qsCaptureSortSkipped: perfStats.qsCaptureSortSkipped,
+            qsCaptureSortRan: perfStats.qsCaptureSortRan,
+            palaceMobilityAddsSaved: perfStats.palaceMobilityAddsSaved,
+            safetyWordSkips: perfStats.safetyWordSkips,
+            safetyDestsSkipped: perfStats.safetyDestsSkipped
+        } : null,
         staticEvalCacheHits: evalHits,
         staticEvalCacheMisses: evalMisses,
         evalCacheSize: EVAL_CACHE_SIZE,
@@ -3457,7 +3490,12 @@ const evaluateLeaf = (pieceState) => {
         const destStart = SEARCH_GENERAL_DEST_OFF[redGeneralSq];
         const destEnd = SEARCH_GENERAL_DEST_OFF[redGeneralSq + 1];
         // 红九宫：黑方 leaf u32；开局常为 0，可跳过空落点
-        if (blackPalaceAttack !== 0) {
+        if (blackPalaceAttack === 0) {
+            if (collectSearchMetrics) {
+                perfStats.safetyWordSkips++;
+                perfStats.safetyDestsSkipped += destEnd - destStart;
+            }
+        } else {
             for (let i = destStart; i < destEnd; i++) {
                 const sq = SEARCH_GENERAL_DEST_DATA[i];
                 if (squareCodes[sq] === 0 && (blackPalaceAttack & (1 << (sq & 31))) !== 0) {
@@ -3472,7 +3510,12 @@ const evaluateLeaf = (pieceState) => {
         const destStart = SEARCH_GENERAL_DEST_OFF[blackDestBase];
         const destEnd = SEARCH_GENERAL_DEST_OFF[blackDestBase + 1];
         // 黑九宫：红方 leaf u32
-        if (redPalaceAttack !== 0) {
+        if (redPalaceAttack === 0) {
+            if (collectSearchMetrics) {
+                perfStats.safetyWordSkips++;
+                perfStats.safetyDestsSkipped += destEnd - destStart;
+            }
+        } else {
             for (let i = destStart; i < destEnd; i++) {
                 const sq = SEARCH_GENERAL_DEST_DATA[i];
                 if (squareCodes[sq] === 0 && (redPalaceAttack & (1 << (sq & 31))) !== 0) {
@@ -3895,6 +3938,9 @@ const quiescence = (
         sortSearchMoves(moves, moveCount, null, null, false);
     } else if (moveCount > 1) {
         sortCaptures(moves, moveCount);
+        if (collectSearchMetrics) perfStats.qsCaptureSortRan++;
+    } else if (collectSearchMetrics) {
+        perfStats.qsCaptureSortSkipped++;
     }
 
     const nextPlayer = currentPlayer ^ 1;
@@ -4452,17 +4498,16 @@ const searchBestMove = (
   const gameStage = getGameStage();
   activeSearchPieceState = loadSearchPieceState(retainedSearchPieceState, board, gameStage);
   const rootPieceState = activeSearchPieceState;
-  const rootGeneralSq = side === SIDE_RED
-    ? rootPieceState.redGeneralSq : rootPieceState.blackGeneralSq;
   const bookMove = openingBook.getBookMoveFromState(rootPieceState, ply);
   if (bookMove) {
     const fromSq = bookMove.from.r * 9 + bookMove.from.c;
     const toSq = bookMove.to.r * 9 + bookMove.to.c;
     const moverCode = rootPieceState.squareCodes[fromSq];
     const encodedBook = (fromSq << 7) | toSq;
-    if (rootGeneralSq >= 0 && moverCode && ((moverCode < 8) === (side === SIDE_RED)) &&
+    const generalSq = side === SIDE_RED ? rootPieceState.redGeneralSq : rootPieceState.blackGeneralSq;
+    if (generalSq >= 0 && moverCode && ((moverCode < 8) === (side === SIDE_RED)) &&
         !excludedRootMoveSet.has(encodedBook)) {
-      const inCheck = isKingInCheckAtSquare(rootPieceState, side, rootGeneralSq);
+      const inCheck = isKingInCheckFromState(rootPieceState, side);
       const checkInfo = inCheck
         ? collectCheckersFromState(rootPieceState, side, scratchRootCheckInfo)
         : null;
@@ -4520,7 +4565,7 @@ const searchBestMove = (
   clearEvalCache();
   activeSearchInitiator = side;
   resetSearchHeuristics(maxDepth);
-  const rootInCheck = isKingInCheckAtSquare(rootPieceState, side, rootGeneralSq);
+  const rootInCheck = isKingInCheckFromState(rootPieceState, side);
   if (rootInCheck) collectCheckersFromState(rootPieceState, side, scratchRootCheckInfo);
   const rootCheckInfo = rootInCheck ? scratchRootCheckInfo : null;
 
