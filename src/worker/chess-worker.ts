@@ -43,8 +43,6 @@ import { logPerfStats, openingBook, snapshotPerfStats } from '../engine/js/searc
 type Emit = (message: WorkerResponse) => void;
 const searchEngine = createSearchEngine();
 
-const gameStage = (): 'early' | 'mid' | 'late' => getGameStage();
-
 const emptyPieceEvaluation = () => ({
   material: 0,
   position: 0,
@@ -71,7 +69,7 @@ const buildSquareInspection = (
   const moves = needMoves ? decodeSquares(getValidMoves(board, pos)) : [];
   const piece = board[pos.r][pos.c];
   // 点棋专用函数，不走通用 evaluateBoard
-  const boardEvaluation = evaluatePiece(board, turn, gameStage());
+  const boardEvaluation = evaluatePiece(board, turn, getGameStage());
   const piecesInfo = boardEvaluation.piecesInfo;
   const boardInfo = boardEvaluation.boardInfo as any;
   hydrateRelationsFromMasks(piecesInfo, boardInfo);
@@ -225,7 +223,7 @@ export const handleWorkerRequest = (request: WorkerRequest, emit: Emit): void =>
         const board = payload.board;
         emit({
           type: 'detailedEvaluation',
-          evaluation: evaluateBoard(board, payload.turn, gameStage()),
+          evaluation: evaluateBoard(board, payload.turn, getGameStage()),
           requestId: payload.requestId
         });
         return;
@@ -242,7 +240,7 @@ export const handleWorkerRequest = (request: WorkerRequest, emit: Emit): void =>
           });
           return;
         }
-        const boardEvaluation = evaluateBoard(board, payload.turn, gameStage());
+        const boardEvaluation = evaluateBoard(board, payload.turn, getGameStage());
         const info = boardEvaluation.piecesInfo.find((candidate: { r: number; c: number }) =>
           candidate.r === payload.pos.r && candidate.c === payload.pos.c
         );
