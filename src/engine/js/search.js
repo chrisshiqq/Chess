@@ -2714,7 +2714,7 @@ const seeMaterialByType = new Int32Array(8);
 // Only tree edges need checkpoint bookkeeping. Temporary legality probes and PV
 // extraction restore the board before any leaf evaluation.
 const makeIncrementalTreeMove = (state, from, to, mover, captured, depth) => {
-    // 静搜不传 depth，不会建检查点。刷新后本层 dirty 归零，同一节点的后续着法不再重复刷新。
+    // 刷新后本层 dirty 归零，同一节点的后续着法不再重复刷新。
     if (depth >= LEAF_CHECKPOINT_MIN_DEPTH && leafPly < leafDirtySlots.length &&
         leafDirtySlots[leafPly] !== 0) {
         advanceLeafCheckpoint(state, leafFrameAtPly[leafPly] + 1);
@@ -3931,7 +3931,8 @@ const quiescence = (
         const knownChecksResolved = knownInCheck &&
             fromSq !== checkedGeneralSq &&
             (checkInfo.count === 1 || !isCannonScreenSquare(fromSq, checkInfo));
-        makeTreeMove(state, fromSq, toSq, moverCode, capturedCode);
+        // 静搜沿用上层检查点，确认合法后再记录本步影响的格子。
+        makeSearchMove(state, fromSq, toSq, moverCode, capturedCode);
         const undoMoverSlot = scratchSearchUndoMoverSlot;
         const undoCapturedSlot = scratchSearchUndoCapturedSlot;
         const receivesCheck = knownChecksResolved
