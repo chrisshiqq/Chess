@@ -10,12 +10,10 @@ import {
     GENERAL_DEST,
     HORSE_DEST,
     ORTH_DIRS,
-    SOLDIER_DEST
-} from './search-lookup.js';
-import {
     SEARCH_POSITION_VALUES,
     SIDE_BLACK,
     SIDE_RED,
+    SOLDIER_DEST,
     activePieceStateFor,
     activeSearchPieceState,
     calculateStaticExchangeScore,

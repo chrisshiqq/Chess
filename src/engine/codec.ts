@@ -2,9 +2,12 @@ import type { Board, CompactBoard, Move, Piece } from '../domain/types';
 import type { EncodedMove, WireBoard } from './protocol';
 import {
     cellToSearchCode,
+    encodeBoardToSearchCodes,
     isCompactBoard,
     searchCodeToPiece
 } from './js/piece-code.js';
+
+export const encodeBoard = (board: WireBoard): CompactBoard => encodeBoardToSearchCodes(board);
 
 export const decodeBoard = (board: WireBoard): Board => {
   if (!Array.isArray(board) || board.length !== 10 || board.some((row) => !Array.isArray(row) || row.length !== 9)) {
