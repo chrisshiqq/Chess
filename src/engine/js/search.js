@@ -15,8 +15,6 @@ import {
     FILE_ROOK_LINE,
     FILE_SECOND_HIGH,
     FILE_SECOND_LOW,
-    FILE_THIRD_HIGH,
-    FILE_THIRD_LOW,
     GENERAL_REL_LINE,
     GENERAL_REL_NEAR,
     HORSE_DEST,
@@ -33,8 +31,6 @@ import {
     RANK_ROOK_LINE,
     RANK_SECOND_HIGH,
     RANK_SECOND_LOW,
-    RANK_THIRD_HIGH,
-    RANK_THIRD_LOW,
     SEARCH_ADVISOR_DEST_DATA,
     SEARCH_ADVISOR_DEST_OFF,
     SEARCH_ATTACK_TARGET,
@@ -122,16 +118,16 @@ const SEARCH_POSITION_VALUES = Array.from({ length: 16 }, () => new Int16Array(9
     }
 })();
 
-// 叶评估专用：每方 1×u32，只记打到对方九宫空格（bit = sq&31，同位原 word0/word2）。
-const scratchLeafPalaceAttack = new Uint32Array(2);
+// 每方用 32 位掩码记录打到对方九宫的空格，bit = sq & 31。
+const scratchLeafPalaceAttack = new Int32Array(2);
 // Packed destinations/rays and inlined relation writes for search leaves.
 // 搜索期间维护紧凑棋子表，避免叶评估/着法准备反复扫描 10x9 对象棋盘。
 // 仅基准诊断开启：额外 performance.now 会影响绝对耗时，正式对弈保持关闭。
 
 // 关系 mask：最多 32 子（中国象棋满盘），bit i = piecesInfo[i]
 let leafRelationScratchFresh = false;
-// 攻击/保护关系共用一块缓冲，每个叶子只需清零一次。
-const scratchLeafRelationWords = new Uint32Array(64);
+// 关系位图用有符号 32 位字，与 JS 位运算一致。槽 31 占符号位，遍历只判断掩码是否为零。
+const scratchLeafRelationWords = new Int32Array(64);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
 const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
 // 同一块缓冲的 8 字节视图，只用来清零。
@@ -140,7 +136,7 @@ const scratchLeafRelationPairs = new Float64Array(scratchLeafRelationWords.buffe
 // 在父检查点之上增量派生自己的 frame。一个节点只写 frame + 1，祖先用的 frame 都不大于它，
 // 所以回溯时不需要还原任何东西。
 const LEAF_CHECKPOINT_MIN_DEPTH = 2;
-const leafDirtySlots = new Uint32Array(64);
+const leafDirtySlots = new Int32Array(64);
 const leafFrameAtPly = new Uint8Array(leafDirtySlots.length);
 const leafCheckpoints = Array.from({ length: leafDirtySlots.length }, createLeafCheckpoint);
 const LEAF_NO_BASE_MOBILITY = new Uint8Array(32);
@@ -150,9 +146,10 @@ const scratchPinRank = new Int8Array(32);
 const scratchPinFile = new Int8Array(32);
 const scratchPinOnlySq = new Int8Array(32);
 const scratchPinnedGuardTargets = new Uint8Array(32);
-let scratchPinnedGuardBits = 0;
 const scratchLeafTotals = new Int32Array(6);
 let scratchLeafAttackedTargetMask = 0;
+let scratchLeafKnownThreat = 0;
+let scratchLeafGuardedCount = 0;
 const scratchOwnScanSlots = new Uint8Array(32);
 let occupancyScanGen = 0;
 let ownScanCacheGen = -1;
@@ -214,6 +211,7 @@ const createEmptySearchPieceState = () => ({
     blackRowOccupancy: new Uint16Array(ROWS),
     slotCodes: new Uint8Array(32),
     slotMaterial: new Int16Array(32),
+    unguardedThreat: new Int16Array(32),
     slotToSquare: new Uint8Array(32),
     redAliveMask: 0,
     blackAliveMask: 0,
@@ -280,6 +278,8 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const materialValue = materialValues[pieceType];
             // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
             slotMaterial[slot] = materialValue;
+            const unguarded = pieceType === 1 ? CHECK_BONUS : materialValue;
+            state.unguardedThreat[slot] = code < 8 ? -unguarded : unguarded;
             if (pieceType === 1) generalSlotMask |= slotBit;
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
@@ -847,127 +847,108 @@ const sortRangeStagedMoves = (moves, start, end) => {
 
 // 垫将：离开钉线会发现对方将。线外失去保护；钉线上仍可反吃。
 // 车/将面对面：整条横/竖线；炮隔两子：只能保那门炮；马腿：只能保那匹马。
-const pinOwnGuardSlot = (
-    squareCodes, squareToSlot, sq, kingIsRed, rank, file, onlySq, guardInterest
-) => {
-    const code = squareCodes[sq];
-    if (code === 0 || (code & 7) === 1) return;
-    if ((code < 8) !== kingIsRed) return;
-    const slot = squareToSlot[sq];
-    const bit = 1 << slot;
-    if ((guardInterest & bit) === 0) return;
-    if ((scratchPinnedGuardBits & bit) === 0) {
-        scratchPinRank[slot] = -1;
-        scratchPinFile[slot] = -1;
-        scratchPinOnlySq[slot] = -1;
-        scratchPinnedGuardBits |= bit;
+// 按将与保护子的位置查钉子。低 3 位是方向；高位是同线两者之间的格，或共用这条马腿的两个马位。
+const PIN_GUARD_GEOMETRY = new Int32Array(REL_SQUARES * REL_SQUARES);
+const PIN_RANK_HIGH = 1, PIN_RANK_LOW = 2, PIN_FILE_HIGH = 3, PIN_FILE_LOW = 4;
+const PIN_HORSE = 5;
+for (let king = 0; king < REL_SQUARES; king++) {
+    const base = king * REL_SQUARES, r = SQ_ROW[king], c = SQ_COL[king];
+    for (let guard = 0; guard < REL_SQUARES; guard++) {
+        if (guard === king) continue;
+        const gr = SQ_ROW[guard], gc = SQ_COL[guard];
+        if (gr !== r && gc !== c) continue;
+        const rank = gr === r;
+        const kingAxis = rank ? c : r;
+        const guardAxis = rank ? gc : gr;
+        const between = (1 << Math.max(kingAxis, guardAxis)) - (2 << Math.min(kingAxis, guardAxis));
+        const high = guardAxis > kingAxis;
+        const dir = rank
+            ? (high ? PIN_RANK_HIGH : PIN_RANK_LOW)
+            : (high ? PIN_FILE_HIGH : PIN_FILE_LOW);
+        PIN_GUARD_GEOMETRY[base + guard] = (between << 3) | dir;
     }
-    if (rank >= 0) scratchPinRank[slot] = rank;
-    if (file >= 0) scratchPinFile[slot] = file;
-    if (onlySq >= 0) {
-        const prev = scratchPinOnlySq[slot];
-        if (prev >= 0 && prev !== onlySq) scratchPinOnlySq[slot] = -2;
-        else if (prev !== -2) scratchPinOnlySq[slot] = onlySq;
+    for (let i = SEARCH_HORSE_CHECKER_OFF[king], n = SEARCH_HORSE_CHECKER_OFF[king + 1]; i < n; i++) {
+        const entry = SEARCH_HORSE_CHECKER_DATA[i];
+        const legIndex = base + (entry >>> 7);
+        const horse = entry & 127;
+        const previous = PIN_GUARD_GEOMETRY[legIndex];
+        const firstHorse = previous ? (previous >>> 3) & 127 : horse;
+        PIN_GUARD_GEOMETRY[legIndex] = PIN_HORSE | (firstHorse << 3) | (horse << 10);
     }
-};
+}
 
-const collectPinsOnRay = (
-    squareCodes, squareToSlot, first, second, third,
-    firstSq, secondSq, thirdSq, kingIsRed, rank, file, guardInterest
-) => {
-    if (first === 255 || second === 255) return;
-    const secondCode = squareCodes[secondSq];
-    if (((secondCode < 8) !== kingIsRed) && (secondCode & 7) < 3) {
-        pinOwnGuardSlot(squareCodes, squareToSlot, firstSq, kingIsRed, rank, file, -1, guardInterest);
-    }
-    if (third === 255) return;
-    const thirdCode = squareCodes[thirdSq];
-    if (((thirdCode < 8) !== kingIsRed) && (thirdCode & 7) === 6) {
-        pinOwnGuardSlot(squareCodes, squareToSlot, firstSq, kingIsRed, -1, -1, thirdSq, guardInterest);
-        pinOwnGuardSlot(squareCodes, squareToSlot, secondSq, kingIsRed, -1, -1, thirdSq, guardInterest);
-    }
-};
-
-const collectPinsFromKing = (pieceState, kingSq, kingIsRed, guardInterest) => {
-    if (kingSq < 0) return;
-    const squareCodes = pieceState.squareCodes;
-    const squareToSlot = pieceState.squareToSlot;
-    const r = SQ_ROW[kingSq];
-    const c = SQ_COL[kingSq];
-    const fileKey = r * FILE_OCC_COUNT + pieceState.colOccupancy[c];
-    let first;
-    let second;
-
-    // 横线上的垫将要有对方的车/将/炮在将所在的这条横线上。对方的子很少出现在这里，
-    // 这条线上没有对方的子时整段跳过。
-    const enemyRowOccupancy = kingIsRed ? pieceState.blackRowOccupancy : pieceState.redRowOccupancy;
-    if (enemyRowOccupancy[r] !== 0) {
-        const rankKey = c * RANK_OCC_COUNT + pieceState.rowOccupancy[r];
-        const rankBase = r * 9;
-        first = RANK_FIRST_HIGH[rankKey];
-        second = RANK_SECOND_HIGH[rankKey];
-        if (first !== 255 && second !== 255) {
-            const third = RANK_THIRD_HIGH[rankKey];
-            collectPinsOnRay(
-                squareCodes, squareToSlot, first, second, third,
-                rankBase + first, rankBase + second, rankBase + third,
-                kingIsRed, r, -1, guardInterest
-            );
+const collectPinnedGuardSlots = (state, interest = 0xffffffff) => {
+    const squareCodes = state.squareCodes;
+    const red = state.redAliveMask;
+    const redKing = state.redGeneralSq;
+    const blackKing = state.blackGeneralSq;
+    let guards = interest & (red | state.blackAliveMask) & ~state.generalSlotMask;
+    let pins = 0;
+    while (guards) {
+        const bit = guards & -guards;
+        guards ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        const ownRed = (red & bit) !== 0;
+        const king = ownRed ? redKing : blackKing;
+        if (king < 0) continue;
+        const sq = state.slotToSquare[slot];
+        const geometry = PIN_GUARD_GEOMETRY[king * REL_SQUARES + sq];
+        if (!geometry) continue;
+        const enemyGeneral = ownRed ? 9 : 1;
+        const enemyCannon = enemyGeneral + 5;
+        const dir = geometry & 7;
+        let onlySq = -1, rank = -1, file = -1;
+        if (dir === PIN_HORSE) {
+            const firstHorse = (geometry >>> 3) & 127;
+            const secondHorse = geometry >>> 10;
+            const horseCode = enemyGeneral + 2;
+            if (squareCodes[firstHorse] === horseCode) {
+                onlySq = secondHorse !== firstHorse && squareCodes[secondHorse] === horseCode ? -2 : firstHorse;
+            } else if (squareCodes[secondHorse] === horseCode) {
+                onlySq = secondHorse;
+            } else continue;
+        } else {
+            const r = SQ_ROW[sq], c = SQ_COL[sq];
+            const isRank = dir <= PIN_RANK_LOW;
+            const occ = isRank ? state.rowOccupancy[r] : state.colOccupancy[c];
+            const between = occ & (geometry >>> 3);
+            if ((between & (between - 1)) !== 0) continue;
+            let first, second;
+            if (isRank) {
+                const key = c * RANK_OCC_COUNT + occ;
+                first = dir === PIN_RANK_HIGH ? RANK_FIRST_HIGH[key] : RANK_FIRST_LOW[key];
+                if (first === 255) continue;
+                second = dir === PIN_RANK_HIGH ? RANK_SECOND_HIGH[key] : RANK_SECOND_LOW[key];
+                first = r * COLS + first;
+                if (second !== 255) second += r * COLS;
+            } else {
+                const key = r * FILE_OCC_COUNT + occ;
+                first = dir === PIN_FILE_HIGH ? FILE_FIRST_HIGH[key] : FILE_FIRST_LOW[key];
+                if (first === 255) continue;
+                second = dir === PIN_FILE_HIGH ? FILE_SECOND_HIGH[key] : FILE_SECOND_LOW[key];
+                first = first * COLS + c;
+                if (second !== 255) second = second * COLS + c;
+            }
+            // 将与保护子之间已有一子时，外侧第一子必须是敌炮。中间为空时还可能被车或将钉住。
+            if (between) {
+                if (squareCodes[first] !== enemyCannon) continue;
+                onlySq = first;
+            } else {
+                const firstCode = squareCodes[first];
+                if (firstCode === enemyGeneral || firstCode === enemyGeneral + 1) {
+                    if (isRank) rank = r;
+                    else file = c;
+                }
+                if (second !== 255 && squareCodes[second] === enemyCannon) onlySq = second;
+                else if (rank < 0 && file < 0) continue;
+            }
         }
-        first = RANK_FIRST_LOW[rankKey];
-        second = RANK_SECOND_LOW[rankKey];
-        if (first !== 255 && second !== 255) {
-            const third = RANK_THIRD_LOW[rankKey];
-            collectPinsOnRay(
-                squareCodes, squareToSlot, first, second, third,
-                rankBase + first, rankBase + second, rankBase + third,
-                kingIsRed, r, -1, guardInterest
-            );
-        }
+        pins |= bit;
+        scratchPinRank[slot] = rank;
+        scratchPinFile[slot] = file;
+        scratchPinOnlySq[slot] = onlySq;
     }
-    first = FILE_FIRST_HIGH[fileKey];
-    second = FILE_SECOND_HIGH[fileKey];
-    if (first !== 255 && second !== 255) {
-        const third = FILE_THIRD_HIGH[fileKey];
-        collectPinsOnRay(
-            squareCodes, squareToSlot, first, second, third,
-            first * 9 + c, second * 9 + c, third * 9 + c,
-            kingIsRed, -1, c, guardInterest
-        );
-    }
-    first = FILE_FIRST_LOW[fileKey];
-    second = FILE_SECOND_LOW[fileKey];
-    if (first !== 255 && second !== 255) {
-        const third = FILE_THIRD_LOW[fileKey];
-        collectPinsOnRay(
-            squareCodes, squareToSlot, first, second, third,
-            first * 9 + c, second * 9 + c, third * 9 + c,
-            kingIsRed, -1, c, guardInterest
-        );
-    }
-
-    const horseCheckerData = SEARCH_HORSE_CHECKER_DATA;
-    for (let i = SEARCH_HORSE_CHECKER_OFF[kingSq], n = SEARCH_HORSE_CHECKER_OFF[kingSq + 1]; i < n; i++) {
-        const entry = horseCheckerData[i];
-        const horseSq = entry & 127;
-        const horseCode = squareCodes[horseSq];
-        if ((horseCode & 7) !== 3 || (horseCode < 8) === kingIsRed) continue;
-        pinOwnGuardSlot(
-            squareCodes, squareToSlot, entry >>> 7, kingIsRed,
-            -1, -1, horseSq, guardInterest
-        );
-    }
-};
-
-const collectPinnedGuardSlots = (pieceState, guardInterest = 0xFFFFFFFF) => {
-    scratchPinnedGuardBits = 0;
-    if ((guardInterest & pieceState.redAliveMask) !== 0) {
-        collectPinsFromKing(pieceState, pieceState.redGeneralSq, true, guardInterest);
-    }
-    if ((guardInterest & pieceState.blackAliveMask) !== 0) {
-        collectPinsFromKing(pieceState, pieceState.blackGeneralSq, false, guardInterest);
-    }
-    return scratchPinnedGuardBits >>> 0;
+    return pins >>> 0;
 };
 
 const pinnedCanGuardSquare = (slot, targetSq) => {
@@ -982,8 +963,9 @@ const pinnedCanGuardSquare = (slot, targetSq) => {
 };
 
 const applyPinnedGuardFilterToLeaf = (pieceState) => {
-    let attacked = scratchLeafAttackedTargetMask >>> 0;
-    if (attacked === 0) return;
+    let attacked = scratchLeafAttackedTargetMask;
+    let knownThreat = 0;
+    const unguardedThreat = pieceState.unguardedThreat;
     const guardBySlot = scratchLeafGuardBySlot;
     let relevantGuards = 0;
     let targetCount = 0;
@@ -992,11 +974,16 @@ const applyPinnedGuardFilterToLeaf = (pieceState) => {
         const bit = bits & -bits;
         bits ^= bit;
         const target = 31 - Math.clz32(bit);
-        const guards = guardBySlot[target] >>> 0;
-        if (guards === 0) continue;
+        const guards = guardBySlot[target];
+        if (guards === 0) {
+            knownThreat += unguardedThreat[target];
+            continue;
+        }
         scratchPinnedGuardTargets[targetCount++] = target;
         relevantGuards |= guards;
     }
+    scratchLeafKnownThreat = knownThreat;
+    scratchLeafGuardedCount = targetCount;
     if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
 };
 
@@ -1007,8 +994,8 @@ const filterPinnedLeafTargets = (pieceState, relevantGuards, targetCount) => {
     const slotToSquare = pieceState.slotToSquare;
     for (let i = 0; i < targetCount; i++) {
         const target = scratchPinnedGuardTargets[i];
-        const guards = guardBySlot[target] >>> 0;
-        let pinnedGuards = (guards & pinned) >>> 0;
+        const guards = guardBySlot[target];
+        let pinnedGuards = guards & pinned;
         if (pinnedGuards === 0) continue;
         let drop = 0;
         const targetSq = slotToSquare[target];
@@ -2308,7 +2295,7 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
     }
     scratchLeafTotals[2] = redMobility;
     scratchLeafTotals[5] = blackMobility;
-    scratchLeafAttackedTargetMask = attackedTargetMask >>> 0;
+    scratchLeafAttackedTargetMask = attackedTargetMask;
     applyPinnedGuardFilterToLeaf(pieceState);
     if (profileRelations) perfStats.leafRelationsMs += performance.now() - relationStart;
     leafRelationScratchFresh = true;
@@ -2699,13 +2686,13 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     scratchLeafPalaceSources = palaceSources;
     scratchLeafTotals[2] = redMobility;
     scratchLeafTotals[5] = blackMobility;
-    scratchLeafAttackedTargetMask = attackedTargetMask >>> 0;
+    scratchLeafAttackedTargetMask = attackedTargetMask;
 };
 
 // 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
-    const alive = (state.redAliveMask | state.blackAliveMask) >>> 0;
+    const alive = state.redAliveMask | state.blackAliveMask;
     buildLeafContributions(state, alive, LEAF_NO_BASE_MOBILITY, frame);
     frame.alive = alive;
     frame.redMobility = scratchLeafTotals[2];
@@ -2729,7 +2716,7 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
 const advanceLeafCheckpoint = (state, frameIndex) => {
     const base = leafCheckpoints[leafFrameAtPly[leafPly]];
     const frame = leafCheckpoints[frameIndex];
-    const alive = (state.redAliveMask | state.blackAliveMask) >>> 0;
+    const alive = state.redAliveMask | state.blackAliveMask;
     const sources = alive & leafDirtySlots[leafPly];
     const keep = alive & ~sources;
     const baseMobility = base.mobility;
@@ -2764,7 +2751,7 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
         if (attackers !== 0) attackedTargets |= 1 << slot;
         guards[slot] = scratchLeafGuardBySlot[slot] | (baseGuards[slot] & keep);
     }
-    frame.attackedTargets = attackedTargets >>> 0;
+    frame.attackedTargets = attackedTargets;
     frame.captureSources = captureSources;
 
     const baseWatches = base.watches;
@@ -2784,6 +2771,8 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
     buildLeafContributions(pieceState, aliveMask & dirty, frame.mobility);
     let targets = 0, relevantGuards = 0, targetCount = 0;
+    const unguardedThreat = pieceState.unguardedThreat;
+    let knownThreat = 0;
     let candidates = scratchLeafAttackedTargetMask | frame.attackedTargets;
     while (candidates) {
         const bit = candidates & -candidates;
@@ -2794,12 +2783,17 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
         scratchLeafAttackBySlot[slot] = attacks;
         targets |= bit;
         const guards = scratchLeafGuardBySlot[slot] | (frame.guards[slot] & keep);
-        if (!guards) continue;
+        if (!guards) {
+            knownThreat += unguardedThreat[slot];
+            continue;
+        }
         scratchLeafGuardBySlot[slot] = guards;
         scratchPinnedGuardTargets[targetCount++] = slot;
         relevantGuards |= guards;
     }
-    scratchLeafAttackedTargetMask = targets >>> 0;
+    scratchLeafAttackedTargetMask = targets;
+    scratchLeafKnownThreat = knownThreat;
+    scratchLeafGuardedCount = targetCount;
     if (relevantGuards) filterPinnedLeafTargets(pieceState, relevantGuards, targetCount);
 
     // 脏子的差值已在上面累加；这里补上检查点总数，并扣掉检查点之后被吃掉的子。
@@ -3553,48 +3547,37 @@ const calculateSlotExchangeScore = (targetValue, attackers, guards, slotMaterial
 const evaluateLeaf = (pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
     const slotMaterial = pieceState.slotMaterial;
-    const generalSlots = pieceState.generalSlotMask;
-    const redAlive = pieceState.redAliveMask | 0;
+    const unguardedThreat = pieceState.unguardedThreat;
     const squareCodes = pieceState.squareCodes;
-    const aliveMask = (pieceState.redAliveMask | pieceState.blackAliveMask) >>> 0;
+    const aliveMask = pieceState.redAliveMask | pieceState.blackAliveMask;
 
     searchLeafRelations(pieceState, aliveMask);
 
-    const checkBonus = CHECK_BONUS;
     const attackBySlot = scratchLeafAttackBySlot;
     const guardBySlot = scratchLeafGuardBySlot;
     const leafPalaceAttack = scratchLeafPalaceAttack;
     const blackPalaceAttack = leafPalaceAttack[1];
     const redPalaceAttack = leafPalaceAttack[0];
     // 攻击方一定是目标的对方，净威胁按目标颜色记号即可，不必再去读攻击方的棋子码。
-    let netThreat = 0;
+    // 无守目标已在合并攻击关系时计分。这里只看曾有守子的目标，其中一部分可能因钉子而失去保护。
+    let netThreat = scratchLeafKnownThreat;
     const threatStart = searchProfile ? performance.now() : 0;
-    let attackedTargets = scratchLeafAttackedTargetMask >>> 0;
-    while (attackedTargets !== 0) {
-        const targetBit = attackedTargets & -attackedTargets;
-        const targetSlot = 31 - Math.clz32(targetBit);
-        attackedTargets ^= targetBit;
-        const attackers = attackBySlot[targetSlot] >>> 0;
-        const firstBit = attackers & -attackers;
-        let threatValue = 0;
-        if (targetBit & generalSlots) {
-            threatValue = checkBonus;
-        } else {
-            const targetValue = slotMaterial[targetSlot];
-            const guards = guardBySlot[targetSlot] >>> 0;
-            if (guards === 0) {
-                threatValue = targetValue;
-            } else if (attackers === (firstBit >>> 0)) {
-                const seeScore = targetValue -
-                    slotMaterial[31 - Math.clz32(firstBit)];
-                if (seeScore > 0) threatValue = seeScore >> 1;
-            } else {
-                const seeScore = calculateSlotExchangeScore(targetValue, attackers, guards, slotMaterial);
-                if (seeScore > 0) threatValue = seeScore >> 1;
-            }
+    for (let i = 0; i < scratchLeafGuardedCount; i++) {
+        const target = scratchPinnedGuardTargets[i];
+        const guards = guardBySlot[target];
+        if (guards === 0) {
+            netThreat += unguardedThreat[target];
+            continue;
         }
-        if (targetBit & redAlive) netThreat -= threatValue;
-        else netThreat += threatValue;
+        const attackers = attackBySlot[target];
+        const targetValue = slotMaterial[target];
+        const exchangeScore = (attackers & (attackers - 1)) === 0
+            ? targetValue - slotMaterial[31 - Math.clz32(attackers)]
+            : calculateSlotExchangeScore(targetValue, attackers, guards, slotMaterial);
+        if (exchangeScore > 0) {
+            const threat = exchangeScore >> 1;
+            netThreat += unguardedThreat[target] < 0 ? -threat : threat;
+        }
     }
     if (searchProfile) perfStats.leafTacticalMs += performance.now() - threatStart;
 
@@ -3607,7 +3590,7 @@ const evaluateLeaf = (pieceState) => {
     if (redGeneralSq >= 0) {
         const destStart = SEARCH_GENERAL_DEST_OFF[redGeneralSq];
         const destEnd = SEARCH_GENERAL_DEST_OFF[redGeneralSq + 1];
-        // 红九宫：黑方 leaf u32；开局常为 0，可跳过空落点
+        // 红九宫：黑方九宫攻击位图；开局常为 0，可跳过空落点
         if (blackPalaceAttack !== 0) {
             for (let i = destStart; i < destEnd; i++) {
                 const sq = SEARCH_GENERAL_DEST_DATA[i];
@@ -3622,7 +3605,7 @@ const evaluateLeaf = (pieceState) => {
         const blackDestBase = DEST_OFF_STRIDE + blackGeneralSq;
         const destStart = SEARCH_GENERAL_DEST_OFF[blackDestBase];
         const destEnd = SEARCH_GENERAL_DEST_OFF[blackDestBase + 1];
-        // 黑九宫：红方 leaf u32
+        // 黑九宫：红方九宫攻击位图
         if (redPalaceAttack !== 0) {
             for (let i = destStart; i < destEnd; i++) {
                 const sq = SEARCH_GENERAL_DEST_DATA[i];
@@ -3938,7 +3921,7 @@ const maxQuiescenceVictimValue = (state, currentPlayer) => {
     const enemyAliveMask = currentPlayer === SIDE_RED
         ? state.blackAliveMask
         : state.redAliveMask;
-    let attacked = (scratchLeafAttackedTargetMask & enemyAliveMask) >>> 0;
+    let attacked = scratchLeafAttackedTargetMask & enemyAliveMask;
     if (attacked === 0) return 0;
     const slotMaterial = state.slotMaterial;
     let maxVictim = 0;
@@ -3998,6 +3981,7 @@ const quiescence = (
         collectCheckersFromState(state, currentPlayer, checkInfo);
     }
     let standPat;
+    let canPruneCapture = false;
     if (!knownInCheck) {
         standPat = staticSearchEval(boardHash, state);
         if (maximizing) {
@@ -4007,15 +3991,18 @@ const quiescence = (
             if (standPat <= alpha) return standPat;
             if (standPat < beta) beta = standPat;
         }
-        const maxVictim = maxQuiescenceVictimValue(state, currentPlayer);
-        if (maximizing) {
-            if (standPat + maxVictim + QUIESCENCE_DELTA_MARGIN < alpha) {
+        // 子力价值非负。连零价值吃子都不会被剪时，可以跳过本层的子力扫描。
+        canPruneCapture = maximizing
+            ? standPat + QUIESCENCE_DELTA_MARGIN < alpha
+            : standPat - QUIESCENCE_DELTA_MARGIN > beta;
+        if (canPruneCapture) {
+            const maxVictim = maxQuiescenceVictimValue(state, currentPlayer);
+            if (maximizing
+                ? standPat + maxVictim + QUIESCENCE_DELTA_MARGIN < alpha
+                : standPat - maxVictim - QUIESCENCE_DELTA_MARGIN > beta) {
                 if (collectSearchMetrics) perfStats.quiescenceDeltaLayers++;
                 return standPat;
             }
-        } else if (standPat - maxVictim - QUIESCENCE_DELTA_MARGIN > beta) {
-            if (collectSearchMetrics) perfStats.quiescenceDeltaLayers++;
-            return standPat;
         }
     }
 
@@ -4058,7 +4045,7 @@ const quiescence = (
         //   minimizing: standPat - capturedValue - margin > beta  ⇒ 无法压低 beta
         // 注意：fail-soft quiescence 下不是严格 sound——被剪捕获可能改写 bestEval
         // （当 bestEval < alpha 时），导致根节点分数小幅偏差。需 SPRT 验证棋力。
-        if (!knownInCheck) {
+        if (canPruneCapture) {
             const capturedValue = state.materialValues[capturedCode & 7];
             if (maximizing) {
                 if (standPat + capturedValue + QUIESCENCE_DELTA_MARGIN < alpha) {
@@ -4119,10 +4106,16 @@ const quiescence = (
 
         if (maximizing) {
             if (value > bestEval) bestEval = value;
-            if (value > alpha) alpha = value;
+            if (value > alpha) {
+                alpha = value;
+                canPruneCapture = !knownInCheck && standPat + QUIESCENCE_DELTA_MARGIN < alpha;
+            }
         } else {
             if (value < bestEval) bestEval = value;
-            if (value < beta) beta = value;
+            if (value < beta) {
+                beta = value;
+                canPruneCapture = !knownInCheck && standPat - QUIESCENCE_DELTA_MARGIN > beta;
+            }
         }
         if (beta <= alpha) break;
     }

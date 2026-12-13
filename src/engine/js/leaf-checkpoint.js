@@ -30,12 +30,12 @@ const shortWatches = buildShortWatchTable();
 export const createLeafCheckpoint = () => {
     const slots = 32;
     // 与搜索临时区同布局：前 32 项为攻击，后 32 项为保护。
-    const relations = new Uint32Array(2 * slots);
+    const relations = new Int32Array(2 * slots);
     // 父子检查点整块复制，按槽读写仍使用各自的元素宽度。
-    const contributionBytes = new Uint8Array(slots * (Uint32Array.BYTES_PER_ELEMENT + 1));
-    const palace = new Uint32Array(contributionBytes.buffer, 0, slots);
+    const contributionBytes = new Uint8Array(slots * (Int32Array.BYTES_PER_ELEMENT + 1));
+    const palace = new Int32Array(contributionBytes.buffer, 0, slots);
     return {
-        watches: new Uint32Array(ROWS * COLS),
+        watches: new Int32Array(ROWS * COLS),
         relations,
         attacks: relations.subarray(0, slots),
         guards: relations.subarray(slots),
