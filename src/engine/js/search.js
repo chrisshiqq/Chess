@@ -17,7 +17,6 @@ import {
     FILE_SECOND_LOW,
     FILE_THIRD_HIGH,
     FILE_THIRD_LOW,
-    GENERAL_DEST,
     GENERAL_REL_LINE,
     GENERAL_REL_NEAR,
     HORSE_DEST,
@@ -49,8 +48,7 @@ import {
     SEARCH_HORSE_DEST_DATA,
     SEARCH_HORSE_DEST_OFF,
     SEARCH_SOLDIER_DEST_DATA,
-    SEARCH_SOLDIER_DEST_OFF,
-    SOLDIER_DEST
+    SEARCH_SOLDIER_DEST_OFF
 } from './search-lookup.js';
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
 import {
@@ -2704,8 +2702,6 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     scratchLeafAttackedTargetMask = attackedTargetMask >>> 0;
 };
 
-const leafDestinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
-
 // 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
@@ -2722,7 +2718,7 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
         frame.captureSources |= frame.attacks[slot];
     }
     frame.watches.fill(0);
-    addLeafWatches(frame, state, leafDestinations, alive);
+    addLeafWatches(frame, state, alive);
     leafFrameAtPly[leafPly] = frameIndex;
     leafDirtySlots[leafPly] = 0;
     leafRelationScratchFresh = false;
@@ -2774,7 +2770,7 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     const baseWatches = base.watches;
     const watches = frame.watches;
     for (let sq = 0; sq < REL_SQUARES; sq++) watches[sq] = baseWatches[sq] & keep;
-    addLeafWatches(frame, state, leafDestinations, sources);
+    addLeafWatches(frame, state, sources);
     leafFrameAtPly[leafPly] = frameIndex;
     leafDirtySlots[leafPly] = 0;
     leafRelationScratchFresh = false;

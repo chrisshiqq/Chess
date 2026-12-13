@@ -1,4 +1,31 @@
-import { COLS, ROWS, SQ_COL, SQ_ROW } from './board.js';
+import { COLS, ROWS, REL_SQUARES, SQ_COL, SQ_ROW } from './board.js';
+import { ADVISOR_DEST, ELEPHANT_DEST, GENERAL_DEST, HORSE_DEST, SOLDIER_DEST } from './search-lookup.js';
+
+// 短步子的依赖只取决于棋子码和起点。共用一条马腿的两个落点只登记一次马腿。
+function buildShortWatchTable() {
+    const destinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
+    const offsets = new Uint16Array(16 * REL_SQUARES + 1);
+    const squares = [];
+    for (let code = 0; code < 16; code++) {
+        const type = code & 7;
+        const table = destinations[type];
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            offsets[code * REL_SQUARES + sq] = squares.length;
+            if (!table) continue;
+            const moves = type === 3 ? table[sq] : table[code < 8 ? 0 : 1][sq];
+            const watched = new Set();
+            for (const dest of moves) {
+                watched.add(dest.r * COLS + dest.c);
+                if (type === 3 || type === 4) watched.add(dest.br * COLS + dest.bc);
+            }
+            for (const target of watched) squares.push(target);
+        }
+    }
+    offsets[16 * REL_SQUARES] = squares.length;
+    return { offsets, squares: Uint8Array.from(squares) };
+}
+
+const shortWatches = buildShortWatchTable();
 
 export const createLeafCheckpoint = () => {
     const slots = 32;
@@ -36,7 +63,7 @@ function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
 // if sq changes occupant, including a capture that leaves the square occupied.
 // Adds the entries of every slot in sources for the current board; the caller
 // provides a table that holds no entries for those slots yet.
-export function addLeafWatches(frame, state, destinations, sources) {
+export function addLeafWatches(frame, state, sources) {
     const watches = frame.watches;
     const squareCodes = state.squareCodes;
     while (sources) {
@@ -59,11 +86,9 @@ export function addLeafWatches(frame, state, destinations, sources) {
             watchRay(watches, squareCodes, bit, sq, -1, col, rankBlockers);
             watchRay(watches, squareCodes, bit, sq, 1, COLS - 1 - col, rankBlockers);
         } else {
-            const moves = type === 3 ? destinations[type][sq] : destinations[type][code < 8 ? 0 : 1][sq];
-            for (let i = 0; i < moves.length; i++) {
-                const dest = moves[i];
-                watches[dest.r * COLS + dest.c] |= bit;
-                if (type === 3 || type === 4) watches[dest.br * COLS + dest.bc] |= bit;
+            const key = code * REL_SQUARES + sq;
+            for (let i = shortWatches.offsets[key], end = shortWatches.offsets[key + 1]; i < end; i++) {
+                watches[shortWatches.squares[i]] |= bit;
             }
         }
     }
