@@ -1,18 +1,28 @@
 import { COLS, ROWS, SQ_COL, SQ_ROW } from './board.js';
 
-export const createLeafCheckpoint = () => ({
-    watches: new Uint32Array(ROWS * COLS),
-    attacks: new Uint32Array(32),
-    guards: new Uint32Array(32),
-    palace: new Uint32Array(32),
-    mobility: new Uint8Array(32),
-    alive: 0,
-    attackedTargets: 0,
-    captureSources: 0,
-    palaceSources: 0,
-    redMobility: 0,
-    blackMobility: 0
-});
+export const createLeafCheckpoint = () => {
+    const slots = 32;
+    // 与搜索临时区同布局：前 32 项为攻击，后 32 项为保护。
+    const relations = new Uint32Array(2 * slots);
+    // 父子检查点整块复制，按槽读写仍使用各自的元素宽度。
+    const contributionBytes = new Uint8Array(slots * (Uint32Array.BYTES_PER_ELEMENT + 1));
+    const palace = new Uint32Array(contributionBytes.buffer, 0, slots);
+    return {
+        watches: new Uint32Array(ROWS * COLS),
+        relations,
+        attacks: relations.subarray(0, slots),
+        guards: relations.subarray(slots),
+        contributionBytes,
+        palace,
+        mobility: contributionBytes.subarray(palace.byteLength),
+        alive: 0,
+        attackedTargets: 0,
+        captureSources: 0,
+        palaceSources: 0,
+        redMobility: 0,
+        blackMobility: 0
+    };
+};
 
 function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
     for (let i = 0; i < distance; i++) {

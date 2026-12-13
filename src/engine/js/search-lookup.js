@@ -150,7 +150,12 @@ const packHorseLegDests = () => {
             const br = r + b[0];
             const bc = c + b[1];
             if (br >= 0 && br < ROWS && bc >= 0 && bc < COLS) d1 = br * 9 + bc;
-            if (d0 === HORSE_NO_DEST && d1 === HORSE_NO_DEST) continue;
+            // 单落点总放在 d0，只有 d1 需要用哨兵。双落点沿用原顺序。
+            if (d0 === HORSE_NO_DEST) {
+                if (d1 === HORSE_NO_DEST) continue;
+                d0 = d1;
+                d1 = HORSE_NO_DEST;
+            }
             words.push((legR * 9 + legC) | (d0 << 7) | (d1 << 14));
         }
     }
@@ -208,10 +213,11 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
                 if (horseR < 0 || horseR >= ROWS || horseC < 0 || horseC >= COLS) continue;
                 const legR = horseR - group.legDr;
                 const legC = horseC - group.legDc;
-                const entry = (legR * 9 + legC) * 128 + horseR * 9 + horseC;
-                horseCheckerWords.push(entry);
-                markGiveCheckNear(sq, entry & 127);
-                markGiveCheckNear(sq, entry >>> 7);
+                const horseSq = horseR * 9 + horseC;
+                const legSq = legR * 9 + legC;
+                horseCheckerWords.push((legSq << 7) | horseSq);
+                markGiveCheckNear(sq, horseSq);
+                markGiveCheckNear(sq, legSq);
             }
         }
         if (r <= 2) {

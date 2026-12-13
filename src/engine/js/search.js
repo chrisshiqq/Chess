@@ -1215,13 +1215,11 @@ const appendHorseCaptures = (moves, fromSq, destData, destStart, destEnd, square
         const packed = destData[i];
         if (squareCodes[packed & 127] !== 0) continue;
         const d0 = (packed >>> 7) & 127;
-        if (d0 !== HORSE_NO_DEST) {
-            const targetCode = squareCodes[d0];
-            if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | d0;
-            }
+        const targetCode = squareCodes[d0];
+        if (targetCode !== 0 && (targetCode < 8) !== isRed) {
+            moves[scratchMoveCount++] = (fromSq << 7) | d0;
         }
-        const d1 = (packed >>> 14) & 127;
+        const d1 = packed >>> 14;
         if (d1 !== HORSE_NO_DEST) {
             const targetCode = squareCodes[d1];
             if (targetCode !== 0 && (targetCode < 8) !== isRed) {
@@ -1236,10 +1234,10 @@ const appendHorseQuiets = (moves, fromSq, destData, destStart, destEnd, squareCo
         const packed = destData[i];
         if (squareCodes[packed & 127] !== 0) continue;
         const d0 = (packed >>> 7) & 127;
-        if (d0 !== HORSE_NO_DEST && squareCodes[d0] === 0) {
+        if (squareCodes[d0] === 0) {
             moves[scratchMoveCount++] = (fromSq << 7) | d0;
         }
-        const d1 = (packed >>> 14) & 127;
+        const d1 = packed >>> 14;
         if (d1 !== HORSE_NO_DEST && squareCodes[d1] === 0) {
             moves[scratchMoveCount++] = (fromSq << 7) | d1;
         }
@@ -1251,13 +1249,13 @@ const appendHorseMoves = (moves, fromSq, destData, destStart, destEnd, squareCod
         const packed = destData[i];
         if (squareCodes[packed & 127] !== 0) continue;
         const d0 = (packed >>> 7) & 127;
-        if (d0 !== HORSE_NO_DEST && (!targetMask || targetMask[d0])) {
+        if (!targetMask || targetMask[d0]) {
             const targetCode = squareCodes[d0];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
                 moves[scratchMoveCount++] = (fromSq << 7) | d0;
             }
         }
-        const d1 = (packed >>> 14) & 127;
+        const d1 = packed >>> 14;
         if (d1 !== HORSE_NO_DEST && (!targetMask || targetMask[d1])) {
             const targetCode = squareCodes[d1];
             if (targetCode === 0 || (targetCode < 8) !== isRed) {
@@ -1587,7 +1585,7 @@ const horseLegDestHas = (destData, destStart, destEnd, toSq, squareCodes) => {
         const packed = destData[i];
         if (
             ((packed >>> 7) & 127) !== toSq &&
-            ((packed >>> 14) & 127) !== toSq
+            (packed >>> 14) !== toSq
         ) continue;
         return squareCodes[packed & 127] === 0;
     }
@@ -2081,23 +2079,21 @@ const calculatePackedSearchLeafRelations = (pieceState, aliveMask) => {
                     const packed = horseDestData[i];
                     if (squareCodes[packed & 127] !== 0) continue;
                     const d0 = (packed >>> 7) & 127;
-                    if (d0 !== HORSE_NO_DEST) {
-                        const targetCode = squareCodes[d0];
-                        if (targetCode === 0) {
-                            if (attackTarget[d0] & attackTargetBit) {
-                                leafPalaceAttack[colorIdx] |= 1 << (d0 & 31);
-                            }
-                            mobilityValue += 1;
-                        } else {
-                            const targetSlot = squareToSlot[d0];
-                            if ((targetCode < 8) !== isRed) {
-                                attackedTargetMask |= 1 << targetSlot;
-                                attackBySlot[targetSlot] |= bit;
-                            }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
+                    const targetCode = squareCodes[d0];
+                    if (targetCode === 0) {
+                        if (attackTarget[d0] & attackTargetBit) {
+                            leafPalaceAttack[colorIdx] |= 1 << (d0 & 31);
                         }
+                        mobilityValue += 1;
+                    } else {
+                        const targetSlot = squareToSlot[d0];
+                        if ((targetCode < 8) !== isRed) {
+                            attackedTargetMask |= 1 << targetSlot;
+                            attackBySlot[targetSlot] |= bit;
+                        }
+                        else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
                     }
-                    const d1 = (packed >>> 14) & 127;
+                    const d1 = packed >>> 14;
                     if (d1 !== HORSE_NO_DEST) {
                         const targetCode = squareCodes[d1];
                         if (targetCode === 0) {
@@ -2465,23 +2461,21 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
                     const packed = horseDestData[i];
                     if (squareCodes[packed & 127] !== 0) continue;
                     const d0 = (packed >>> 7) & 127;
-                    if (d0 !== HORSE_NO_DEST) {
-                        const targetCode = squareCodes[d0];
-                        if (targetCode === 0) {
-                            if (attackTarget[d0] & attackTargetBit) {
-                                palace |= 1 << (d0 & 31);
-                            }
-                            mobilityValue += 1;
-                        } else {
-                            const targetSlot = squareToSlot[d0];
-                            if ((targetCode < 8) !== isRed) {
-                                attackedTargetMask |= 1 << targetSlot;
-                                attackBySlot[targetSlot] |= bit;
-                            }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
+                    const targetCode = squareCodes[d0];
+                    if (targetCode === 0) {
+                        if (attackTarget[d0] & attackTargetBit) {
+                            palace |= 1 << (d0 & 31);
                         }
+                        mobilityValue += 1;
+                    } else {
+                        const targetSlot = squareToSlot[d0];
+                        if ((targetCode < 8) !== isRed) {
+                            attackedTargetMask |= 1 << targetSlot;
+                            attackBySlot[targetSlot] |= bit;
+                        }
+                        else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
                     }
-                    const d1 = (packed >>> 14) & 127;
+                    const d1 = packed >>> 14;
                     if (d1 !== HORSE_NO_DEST) {
                         const targetCode = squareCodes[d1];
                         if (targetCode === 0) {
@@ -2722,8 +2716,7 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
     frame.blackMobility = scratchLeafTotals[5];
     frame.attackedTargets = scratchLeafAttackedTargetMask;
     frame.palaceSources = scratchLeafPalaceSources;
-    frame.attacks.set(scratchLeafAttackBySlot);
-    frame.guards.set(scratchLeafGuardBySlot); // Pins depend on the final child position.
+    frame.relations.set(scratchLeafRelationWords); // Pins depend on the final child position.
     frame.captureSources = 0;
     for (let slot = 0; slot < state.slotCount; slot++) {
         frame.captureSources |= frame.attacks[slot];
@@ -2744,8 +2737,7 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     const sources = alive & leafDirtySlots[leafPly];
     const keep = alive & ~sources;
     const baseMobility = base.mobility;
-    frame.mobility.set(baseMobility);
-    frame.palace.set(base.palace);
+    frame.contributionBytes.set(base.contributionBytes);
     buildLeafContributions(state, sources, baseMobility, frame);
 
     let redMobility = base.redMobility + scratchLeafTotals[2];
@@ -3730,10 +3722,8 @@ const appendScoredQuiescenceHorseCaptures = (
         const packed = destData[i];
         if (squareCodes[packed & 127] !== 0) continue;
         const d0 = (packed >>> 7) & 127;
-        if (d0 !== HORSE_NO_DEST) {
-            appendScoredQuiescenceCapture(moves, fromSq, d0, isRed, moverValue, pieceState);
-        }
-        const d1 = (packed >>> 14) & 127;
+        appendScoredQuiescenceCapture(moves, fromSq, d0, isRed, moverValue, pieceState);
+        const d1 = packed >>> 14;
         if (d1 !== HORSE_NO_DEST) {
             appendScoredQuiescenceCapture(moves, fromSq, d1, isRed, moverValue, pieceState);
         }
