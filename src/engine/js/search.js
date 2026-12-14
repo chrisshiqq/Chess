@@ -15,8 +15,14 @@ import {
     FILE_ROOK_LINE,
     FILE_SECOND_HIGH,
     FILE_SECOND_LOW,
+    GENERAL_RANK_HIGH,
+    GENERAL_RANK_LOW,
+    GENERAL_FILE_HIGH,
+    GENERAL_FILE_LOW,
     GENERAL_REL_LINE,
-    GENERAL_REL_NEAR,
+    GENERAL_REL_HORSE_LEG,
+    HORSE_LEG_INDEX_SHIFT,
+    GENERAL_REL_DIRECT,
     HORSE_DEST,
     HORSE_NO_DEST,
     LINE_NO_TARGET,
@@ -41,6 +47,8 @@ import {
     SEARCH_GENERAL_REL,
     SEARCH_HORSE_CHECKER_DATA,
     SEARCH_HORSE_CHECKER_OFF,
+    SEARCH_HORSE_LEG_BY_SOURCE,
+    SEARCH_HORSES_BY_LEG,
     SEARCH_HORSE_DEST_DATA,
     SEARCH_HORSE_DEST_OFF,
     SEARCH_SOLDIER_DEST_DATA,
@@ -446,118 +454,88 @@ const unmakeSearchMove = (
     }
 };
 
-// 完整检查 = 同线车炮/兵闪将 + 腾马腿闪将。保留原函数名避免大范围修改。
-const moveTouchesLineOrUnblockedHorseCheck = (state, attackerIsRed, generalSq, fromSq, toSq) => {
+// 起点和落点可以同时改变炮架。同一方向合并后，只查走子后的第一、第二个阻挡。
+const touchedLineChecksKing = (state, attackerIsRed, generalSq, lines) => {
     const squareCodes = state.squareCodes;
+    const enemyGeneral = attackerIsRed ? 1 : 9;
+    const enemyRook = enemyGeneral + 1, enemyCannon = enemyGeneral + 5;
     const gr = SQ_ROW[generalSq];
     const gc = SQ_COL[generalSq];
-    const fromR = SQ_ROW[fromSq];
-    const fromC = SQ_COL[fromSq];
-    const toR = SQ_ROW[toSq];
-    const toC = SQ_COL[toSq];
-    const fromOnRank = fromR === gr;
-    const fromOnFile = fromC === gc;
-    const toOnRank = toR === gr;
-    const toOnFile = toC === gc;
-
-    // --- 直线段：车/炮/兵在将同线打将（含闪将、炮架翻转） ---
-    if (fromOnRank || toOnRank) {
+    if (lines & (GENERAL_RANK_HIGH | GENERAL_RANK_LOW)) {
         const rankKey = gc * RANK_OCC_COUNT + state.rowOccupancy[gr];
-        if ((fromOnRank && fromC > gc) || (toOnRank && toC > gc)) {
+        if (lines & GENERAL_RANK_HIGH) {
             const first = RANK_FIRST_HIGH[rankKey];
             if (first !== 255) {
                 let pieceCode = squareCodes[gr * COLS + first];
-                if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) < 3) return true;
+                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
                 const second = RANK_SECOND_HIGH[rankKey];
                 if (second !== 255) {
                     pieceCode = squareCodes[gr * COLS + second];
-                    if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) === 6) return true;
+                    if (pieceCode === enemyCannon) return true;
                 }
             }
         }
-        if ((fromOnRank && fromC < gc) || (toOnRank && toC < gc)) {
+        if (lines & GENERAL_RANK_LOW) {
             const first = RANK_FIRST_LOW[rankKey];
             if (first !== 255) {
                 let pieceCode = squareCodes[gr * COLS + first];
-                if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) < 3) return true;
+                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
                 const second = RANK_SECOND_LOW[rankKey];
                 if (second !== 255) {
                     pieceCode = squareCodes[gr * COLS + second];
-                    if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) === 6) return true;
+                    if (pieceCode === enemyCannon) return true;
                 }
             }
         }
     }
-    if (fromOnFile || toOnFile) {
+    if (lines & (GENERAL_FILE_HIGH | GENERAL_FILE_LOW)) {
         const fileKey = gr * FILE_OCC_COUNT + state.colOccupancy[gc];
-        if ((fromOnFile && fromR > gr) || (toOnFile && toR > gr)) {
+        if (lines & GENERAL_FILE_HIGH) {
             const first = FILE_FIRST_HIGH[fileKey];
             if (first !== 255) {
                 let pieceCode = squareCodes[first * COLS + gc];
-                if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) < 3) return true;
+                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
                 const second = FILE_SECOND_HIGH[fileKey];
                 if (second !== 255) {
                     pieceCode = squareCodes[second * COLS + gc];
-                    if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) === 6) return true;
+                    if (pieceCode === enemyCannon) return true;
                 }
             }
         }
-        if ((fromOnFile && fromR < gr) || (toOnFile && toR < gr)) {
+        if (lines & GENERAL_FILE_LOW) {
             const first = FILE_FIRST_LOW[fileKey];
             if (first !== 255) {
                 let pieceCode = squareCodes[first * COLS + gc];
-                if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) < 3) return true;
+                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
                 const second = FILE_SECOND_LOW[fileKey];
                 if (second !== 255) {
                     pieceCode = squareCodes[second * COLS + gc];
-                    if ((pieceCode < 8) === attackerIsRed && (pieceCode & 7) === 6) return true;
+                    if (pieceCode === enemyCannon) return true;
                 }
             }
-        }
-    }
-
-    // --- 马段：腾马腿闪将（fromSq 必须是 general 斜对角邻居） ---
-    if (Math.abs(fromR - gr) === 1 && Math.abs(fromC - gc) === 1) {
-        const horseCheckerData = SEARCH_HORSE_CHECKER_DATA;
-        for (let i = SEARCH_HORSE_CHECKER_OFF[generalSq], n = SEARCH_HORSE_CHECKER_OFF[generalSq + 1]; i < n; i++) {
-            const entry = horseCheckerData[i];
-            if (fromSq !== (entry >>> 7)) continue;
-            const pieceCode = squareCodes[entry & 127];
-            if (pieceCode !== 0 && (pieceCode < 8) === attackerIsRed && (pieceCode & 7) === 3) return true;
         }
     }
 
     return false;
 };
 
-// 落点这枚马/兵是否直接打将。车炮将、闪将、炮架、腾腿不在这里。
-const movedHorseOrSoldierChecksKing = (state, attackerIsRed, generalSq, toSq) => {
-    const pieceCode = state.squareCodes[toSq];
-    const pieceType = pieceCode & 7;
-    if (pieceType !== 3 && pieceType !== 7) return false;
+const unblockedHorseChecksKing = (squareCodes, attackerIsRed, generalSq, fromRel) => {
+    const horses = SEARCH_HORSES_BY_LEG[generalSq * 4 + (fromRel >>> HORSE_LEG_INDEX_SHIFT)];
+    const horseCode = attackerIsRed ? 3 : 11;
+    return squareCodes[horses & 127] === horseCode || squareCodes[horses >>> 7] === horseCode;
+};
 
-    const squareCodes = state.squareCodes;
-
+const movedHorseOrSoldierChecksKing = (squareCodes, attackerIsRed, generalSq, toSq, toKey, moverCode) => {
+    const pieceType = moverCode & 7;
     if (pieceType === 3) {
-        const horseCheckerData = SEARCH_HORSE_CHECKER_DATA;
-        for (let i = SEARCH_HORSE_CHECKER_OFF[generalSq], n = SEARCH_HORSE_CHECKER_OFF[generalSq + 1]; i < n; i++) {
-            const entry = horseCheckerData[i];
-            if ((entry & 127) !== toSq) continue;
-            if (squareCodes[entry >>> 7] === 0) return true;
-        }
-        return false;
+        const leg = SEARCH_HORSE_LEG_BY_SOURCE[toKey];
+        return leg >= 0 && squareCodes[leg] === 0;
     }
-
+    if (pieceType !== 7) return false;
     const gr = SQ_ROW[generalSq];
-    const gc = SQ_COL[generalSq];
-    const enemyForward = attackerIsRed ? 1 : -1;
-    if (SQ_COL[toSq] === gc && SQ_ROW[toSq] === gr - enemyForward) return true;
-    const crossedRiver = attackerIsRed ? gr >= 5 : gr <= 4;
-    if (crossedRiver && SQ_ROW[toSq] === gr) {
-        const toC = SQ_COL[toSq];
-        if (toC === gc + 1 || toC === gc - 1) return true;
-    }
-    return false;
+    const distance = generalSq - toSq;
+    if (distance === (attackerIsRed ? COLS : -COLS)) return true;
+    return (attackerIsRed ? gr >= 5 : gr <= 4) && SQ_ROW[toSq] === gr && Math.abs(distance) === 1;
 };
 
 const CHECK_KIND_RAY = 1;
@@ -646,34 +624,28 @@ const moveResolvesKnownChecks = (fromSq, toSq, generalSq, checkInfo) => {
 // 走子后是否使己方将不安全（飞将或被将）。调用前须已 makeSearchMove。
 const moveReceivesCheck = (pieceState, color, fromSq, toSq, wasInCheck, checkInfo) => {
     const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
-    if (!wasInCheck) {
-        if (generalSq === toSq) return isKingInCheckAtSquare(pieceState, color, generalSq);
-        // 起点、落点都不与将同线，且起点不是马腿位：不可能暴露己方将。
-        const relBase = generalSq * REL_SQUARES;
-        if ((SEARCH_GENERAL_REL[relBase + fromSq] |
-            (SEARCH_GENERAL_REL[relBase + toSq] & GENERAL_REL_LINE)) === 0) {
-            return false;
-        }
-        return moveTouchesLineOrUnblockedHorseCheck(
-            pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
-        );
+    if (generalSq === toSq || (wasInCheck && (!checkInfo || checkInfo.count === 0))) {
+        return isKingInCheckAtSquare(pieceState, color, generalSq);
     }
-    if (checkInfo && checkInfo.count > 0) {
-        if (generalSq === toSq) return isKingInCheckAtSquare(pieceState, color, generalSq);
-        if (!moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) return true;
-        return moveTouchesLineOrUnblockedHorseCheck(
-            pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
-        );
-    }
-    return isKingInCheckAtSquare(pieceState, color, generalSq);
+    if (wasInCheck && !moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) return true;
+    return moveExposesCheck(pieceState, color, generalSq, fromSq, toSq);
+};
+
+// 己方非将帅走子后，只可能新增直线攻击或腾腿马将。
+const moveExposesCheck = (state, color, generalSq, fromSq, toSq) => {
+    const base = generalSq * REL_SQUARES;
+    const fromRel = SEARCH_GENERAL_REL[base + fromSq];
+    const lines = (fromRel | SEARCH_GENERAL_REL[base + toSq]) & GENERAL_REL_LINE;
+    const attackerIsRed = color !== SIDE_RED;
+    return (lines !== 0 && touchedLineChecksKing(state, attackerIsRed, generalSq, lines)) ||
+        ((fromRel & GENERAL_REL_HORSE_LEG) !== 0 &&
+            unblockedHorseChecksKing(state.squareCodes, attackerIsRed, generalSq, fromRel));
 };
 
 // generateCheckEvasions 已确认该非将帅着法能解除所有已知将军；这里只检查走子后新暴露的攻击。
-const moveReceivesCheckAfterKnownResolution = (pieceState, color, fromSq, toSq) => {
-    const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
-    return moveTouchesLineOrUnblockedHorseCheck(
-        pieceState, color !== SIDE_RED, generalSq, fromSq, toSq
-    );
+const moveReceivesCheckAfterKnownResolution = (state, color, fromSq, toSq) => {
+    const generalSq = color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
+    return moveExposesCheck(state, color, generalSq, fromSq, toSq);
 };
 
 // 从伪合法着法中过滤出不送将/不飞将的合法着法（UI/根节点/开局库校验）
@@ -3235,19 +3207,24 @@ const isKingInCheckFromState = (state, color) => isKingInCheckAtSquare(
 );
 
 // 已 make：增量判断本步是否将军。先按将线/马位腿/兵位快速否证。
-const moveGivesCheck = (state, checkedColor, fromSq, toSq) => {
-    const checkedIsRed = checkedColor === SIDE_RED;
-    const generalSq = checkedColor === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
+const moveGivesCheck = (state, checkedColor, fromSq, toSq, moverCode) => {
+    const attackerIsRed = checkedColor === SIDE_BLACK;
+    const generalSq = attackerIsRed ? state.blackGeneralSq : state.redGeneralSq;
     // Capturing a general leaves a terminal child without that king.
     if (generalSq < 0) return true;
-    // 起点、落点都不与对方将同线，也都不在马/兵打将的近身位：不可能将军。
-    const relBase = generalSq * REL_SQUARES;
-    if ((SEARCH_GENERAL_REL[relBase + fromSq] | SEARCH_GENERAL_REL[relBase + toSq]) === 0) {
-        return false;
-    }
-    return moveTouchesLineOrUnblockedHorseCheck(
-        state, !checkedIsRed, generalSq, fromSq, toSq
-    ) || movedHorseOrSoldierChecksKing(state, !checkedIsRed, generalSq, toSq);
+    const base = generalSq * REL_SQUARES;
+    const fromRel = SEARCH_GENERAL_REL[base + fromSq];
+    const toKey = base + toSq;
+    const toRel = SEARCH_GENERAL_REL[toKey];
+    const affected = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
+        (toRel & (GENERAL_REL_LINE | GENERAL_REL_DIRECT));
+    if (affected === 0) return false;
+    const lines = affected & GENERAL_REL_LINE;
+    return (lines !== 0 && touchedLineChecksKing(state, attackerIsRed, generalSq, lines)) ||
+        ((fromRel & GENERAL_REL_HORSE_LEG) !== 0 &&
+            unblockedHorseChecksKing(state.squareCodes, attackerIsRed, generalSq, fromRel)) ||
+        ((toRel & GENERAL_REL_DIRECT) !== 0 &&
+            movedHorseOrSoldierChecksKing(state.squareCodes, attackerIsRed, generalSq, toSq, toKey, moverCode));
 };
 
 
@@ -4087,7 +4064,7 @@ const quiescence = (
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
         const childInCheck = moveGivesCheck(
-            state, nextPlayer, fromSq, toSq
+            state, nextPlayer, fromSq, toSq, moverCode
         );
         legalMovesFound++;
         if (collectSearchMetrics) perfStats.legalMovesSearched++;
@@ -4339,7 +4316,7 @@ const alphaBeta = (
         const nextHash = childBoardHash(
             boardHash, fromSq, toSq, moverCode, capturedCode
         );
-        const childInCheck = moveGivesCheck(stagedPieceState, nextPlayer, fromSq, toSq);
+        const childInCheck = moveGivesCheck(stagedPieceState, nextPlayer, fromSq, toSq, moverCode);
         legalMovesFound++;
         if (collectSearchMetrics) perfStats.legalMovesSearched++;
         // LMR：未将军时，靠后的安静着先减深空窗；看起来能改进 α/β 再全深回搜
@@ -4801,7 +4778,7 @@ const searchBestMove = (
         rootHash, rootFromSq, rootToSq, moverCode, capturedCode
       );
       const childInCheck = moveGivesCheck(
-        rootPieceState, nextSide, rootFromSq, rootToSq
+        rootPieceState, nextSide, rootFromSq, rootToSq, moverCode
       );
 
       rootAlpha = searchRootMove(

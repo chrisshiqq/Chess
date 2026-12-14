@@ -179,21 +179,24 @@ export const SEARCH_HORSE_DEST_OFF = packedHorseDest.offsets;
 export const SEARCH_HORSE_DEST_DATA = packedHorseDest.data;
 export const SEARCH_HORSE_CHECKER_OFF = new Uint16Array(DEST_OFF_STRIDE);
 export let SEARCH_HORSE_CHECKER_DATA = null;
-const SEARCH_GIVES_CHECK_NEAR = new Uint32Array(REL_SQUARES * 3);
-// [将格 * 90 + 格]：该格与将同行/同列（LINE），或处在马/兵能打将的格及其马腿上（NEAR）。
-// 走子涉及的两格都为 0 时不可能改变这枚将的受攻状态，热路径只查这一张表，不必拆 r/c。
-export const GENERAL_REL_LINE = 1;
-export const GENERAL_REL_NEAR = 2;
+// 低四位是将到该格的射线。起、落点取并集后，每条受影响的射线只查一次。
+export const GENERAL_RANK_HIGH = 1, GENERAL_RANK_LOW = 2;
+export const GENERAL_FILE_HIGH = 4, GENERAL_FILE_LOW = 8;
+export const GENERAL_REL_LINE = GENERAL_RANK_HIGH | GENERAL_RANK_LOW | GENERAL_FILE_HIGH | GENERAL_FILE_LOW;
+export const GENERAL_REL_DIRECT = 16;
+// 标有马腿的格用高两位索引将周围的四个斜角。
+export const GENERAL_REL_HORSE_LEG = 32;
+export const GENERAL_REL_NEAR = GENERAL_REL_DIRECT | GENERAL_REL_HORSE_LEG;
+export const HORSE_LEG_INDEX_SHIFT = 6;
 export const SEARCH_GENERAL_REL = new Uint8Array(REL_SQUARES * REL_SQUARES);
+export const SEARCH_HORSE_LEG_BY_SOURCE = new Int8Array(REL_SQUARES * REL_SQUARES).fill(-1);
+export const SEARCH_HORSES_BY_LEG = new Uint16Array(REL_SQUARES * 4);
 // 数值安全只查询对方将所在九宫的空格。
 // bit 0: red attack is relevant (black palace); bit 1: black attack is relevant (red palace).
 export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
 
 (() => {
     const horseCheckerWords = [];
-    const markGiveCheckNear = (kingSq, target) => {
-        SEARCH_GIVES_CHECK_NEAR[kingSq * 3 + (target >>> 5)] |= 1 << (target & 31);
-    };
 
     for (let sq = 0; sq < REL_SQUARES; sq++) {
         const r = SQ_ROW[sq];
@@ -204,6 +207,7 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
         }
 
         SEARCH_HORSE_CHECKER_OFF[sq] = horseCheckerWords.length;
+        const base = sq * REL_SQUARES;
         for (let g = 0; g < HORSE_LEG_GROUPS.length; g++) {
             const group = HORSE_LEG_GROUPS[g];
             for (let i = 0; i < group.dests.length; i++) {
@@ -216,31 +220,34 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
                 const horseSq = horseR * 9 + horseC;
                 const legSq = legR * 9 + legC;
                 horseCheckerWords.push((legSq << 7) | horseSq);
-                markGiveCheckNear(sq, horseSq);
-                markGiveCheckNear(sq, legSq);
+                SEARCH_GENERAL_REL[base + horseSq] |= GENERAL_REL_DIRECT;
+                SEARCH_HORSE_LEG_BY_SOURCE[base + horseSq] = legSq;
+                const quadrant = (legR > r ? 2 : 0) + (legC > c ? 1 : 0);
+                const index = sq * 4 + quadrant;
+                // 边线可能只有一个马位，此时两个字段都指向它。格 0 也是有效马位。
+                const firstHorse = SEARCH_GENERAL_REL[base + legSq] & GENERAL_REL_HORSE_LEG
+                    ? SEARCH_HORSES_BY_LEG[index] & 127 : horseSq;
+                SEARCH_HORSES_BY_LEG[index] = firstHorse | (horseSq << 7);
+                SEARCH_GENERAL_REL[base + legSq] = GENERAL_REL_HORSE_LEG |
+                    (quadrant << HORSE_LEG_INDEX_SHIFT);
             }
         }
-        if (r <= 2) {
-            if (r + 1 < ROWS) markGiveCheckNear(sq, (r + 1) * 9 + c);
-            if (c > 0) markGiveCheckNear(sq, sq - 1);
-            if (c < COLS - 1) markGiveCheckNear(sq, sq + 1);
-        } else if (r >= 7) {
-            if (r > 0) markGiveCheckNear(sq, (r - 1) * 9 + c);
-            if (c > 0) markGiveCheckNear(sq, sq - 1);
-            if (c < COLS - 1) markGiveCheckNear(sq, sq + 1);
+        // 兵的四个相邻格均标记，前进方向和是否过河在落子后按颜色判断。
+        for (let col = 0; col < COLS; col++) {
+            if (col === c) continue;
+            const key = base + r * COLS + col;
+            SEARCH_GENERAL_REL[key] |= col > c ? GENERAL_RANK_HIGH : GENERAL_RANK_LOW;
+            if (Math.abs(col - c) === 1) SEARCH_GENERAL_REL[key] |= GENERAL_REL_DIRECT;
+        }
+        for (let row = 0; row < ROWS; row++) {
+            if (row === r) continue;
+            const key = base + row * COLS + c;
+            SEARCH_GENERAL_REL[key] |= row > r ? GENERAL_FILE_HIGH : GENERAL_FILE_LOW;
+            if (Math.abs(row - r) === 1) SEARCH_GENERAL_REL[key] |= GENERAL_REL_DIRECT;
         }
     }
     SEARCH_HORSE_CHECKER_OFF[REL_SQUARES] = horseCheckerWords.length;
     SEARCH_HORSE_CHECKER_DATA = new Uint16Array(horseCheckerWords);
-
-    for (let kingSq = 0; kingSq < REL_SQUARES; kingSq++) {
-        for (let sq = 0; sq < REL_SQUARES; sq++) {
-            let rel = 0;
-            if (SQ_ROW[sq] === SQ_ROW[kingSq] || SQ_COL[sq] === SQ_COL[kingSq]) rel |= GENERAL_REL_LINE;
-            if (SEARCH_GIVES_CHECK_NEAR[kingSq * 3 + (sq >>> 5)] & (1 << (sq & 31))) rel |= GENERAL_REL_NEAR;
-            SEARCH_GENERAL_REL[kingSq * REL_SQUARES + sq] = rel;
-        }
-    }
 })();
 
 // Ranks use 9-bit occupancy and files use 10-bit occupancy. Each lookup returns
