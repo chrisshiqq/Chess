@@ -142,8 +142,6 @@ let leafRelationScratchFresh = false;
 const LEAF_NO_SLOT = 32;
 const LEAF_SIDE_STRIDE = 34;
 const LEAF_IGNORE = 64;
-const LEAF_ATTACK_BIT = new Int32Array(LEAF_IGNORE + 1);
-for (let slot = 0; slot < 32; slot++) LEAF_ATTACK_BIT[slot] = 1 << slot;
 const scratchLeafRelations = new Int32Array(LEAF_IGNORE + 1);
 const scratchLeafRelationWords = scratchLeafRelations.subarray(0, LEAF_IGNORE);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
@@ -224,6 +222,7 @@ const createEmptySearchPieceState = () => ({
     // 行首或列首 + REL_SQUARES 均落到后半段，始终读到 LEAF_NO_SLOT。
     squareToSlot: new Int8Array(REL_SQUARES * 2),
     relationIndex: new Uint8Array(2 * LEAF_SIDE_STRIDE),
+    attackBits: new Int32Array(2 * LEAF_SIDE_STRIDE),
     squareCodes: new Uint8Array(REL_SQUARES + 1),
     rowOccupancy: new Uint16Array(ROWS),
     colOccupancy: new Uint16Array(COLS),
@@ -261,6 +260,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     squareToSlot.fill(-1, 0, REL_SQUARES);
     squareToSlot.fill(LEAF_NO_SLOT, REL_SQUARES);
     state.relationIndex.fill(LEAF_IGNORE);
+    state.attackBits.fill(0);
     squareCodes.fill(0);
     rowOccupancy.fill(0);
     colOccupancy.fill(0);
@@ -291,7 +291,10 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const slotBit = 1 << slot;
             slotCodes[slot] = code;
             const side = code >>> 3;
-            state.relationIndex[1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot] = slot;
+            // 目标槽固定，关系下标和攻击位可并行查表，避免先查下标再取位。
+            const enemyIndex = 1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot;
+            state.relationIndex[enemyIndex] = slot;
+            state.attackBits[enemyIndex] = slotBit;
             if (pieceType !== 1) state.relationIndex[1 + side * LEAF_SIDE_STRIDE + slot] = 32 + slot;
             slotToSquare[slot] = sq;
             squareToSlot[sq] = slot;
@@ -300,7 +303,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             colOccupancy[c] |= 1 << r;
             evalVerificationHash ^= EVAL_VERIFY_HASH_BY_CODE[code][sq];
             if (pieceType === 2 || pieceType === 3 || pieceType === 6) {
-                nullMoveMaterialMask = (nullMoveMaterialMask | slotBit) >>> 0;
+                nullMoveMaterialMask |= slotBit;
             }
             const materialValue = materialValues[pieceType];
             // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
@@ -312,13 +315,13 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
                 if (pieceType === 1) redGeneralSq = sq;
-                redAliveMask = (redAliveMask | slotBit) >>> 0;
+                redAliveMask |= slotBit;
                 redRowOccupancy[r] |= 1 << c;
                 netMaterial += materialValue;
                 netPosition += positionValue;
             } else {
                 if (pieceType === 1) blackGeneralSq = sq;
-                blackAliveMask = (blackAliveMask | slotBit) >>> 0;
+                blackAliveMask |= slotBit;
                 blackRowOccupancy[r] |= 1 << c;
                 netMaterial -= materialValue;
                 netPosition -= positionValue;
@@ -387,8 +390,8 @@ const makeSearchMove = (state, fromSq, toSq, moverCode, capturedCode) => {
     if (capturedSlot >= 0) {
         const capturedIsRed = capturedCode < 8;
         const capturedBit = 1 << capturedSlot;
-        if (capturedIsRed) state.redAliveMask = (state.redAliveMask & ~capturedBit) >>> 0;
-        else state.blackAliveMask = (state.blackAliveMask & ~capturedBit) >>> 0;
+        if (capturedIsRed) state.redAliveMask &= ~capturedBit;
+        else state.blackAliveMask &= ~capturedBit;
         const capturedAt = (capturedCode << 8) | (toSq << 1);
         state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
         state.netPosition -= SEARCH_PIECE_SQUARE[capturedAt + 1];
@@ -440,8 +443,8 @@ const unmakeSearchMove = (
     if (capturedSlot >= 0) {
         const capturedIsRed = capturedCode < 8;
         const capturedBit = 1 << capturedSlot;
-        if (capturedIsRed) state.redAliveMask = (state.redAliveMask | capturedBit) >>> 0;
-        else state.blackAliveMask = (state.blackAliveMask | capturedBit) >>> 0;
+        if (capturedIsRed) state.redAliveMask |= capturedBit;
+        else state.blackAliveMask |= capturedBit;
         const capturedAt = (capturedCode << 8) | (toSq << 1);
         state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
         state.netPosition += SEARCH_PIECE_SQUARE[capturedAt + 1];
@@ -878,9 +881,9 @@ const collectPinnedGuardSlots = (state, interest = 0xffffffff) => {
     let guards = interest & (red | state.blackAliveMask) & ~state.generalSlotMask;
     let pins = 0;
     while (guards) {
-        const bit = guards & -guards;
+        const slot = 31 - Math.clz32(guards);
+        const bit = 1 << slot;
         guards ^= bit;
-        const slot = 31 - Math.clz32(bit);
         const ownRed = (red & bit) !== 0;
         const king = ownRed ? redKing : blackKing;
         if (king < 0) continue;
@@ -1074,334 +1077,6 @@ const applyOccupiedSliderHit = (
     return 0;
 };
 
-const appendBlockedCaptures = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed >>> 7] !== 0) continue;
-        const toSq = packed & 127;
-        const targetCode = squareCodes[toSq];
-        if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendBlockedQuiets = (moves, fromSq, destData, destStart, destEnd, squareCodes) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed >>> 7] !== 0) continue;
-        const toSq = packed & 127;
-        if (squareCodes[toSq] === 0) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendBlockedMoves = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask) => {
-    if (targetMask) {
-        for (let i = destStart; i < destEnd; i++) {
-            const packed = destData[i];
-            if (squareCodes[packed >>> 7] !== 0) continue;
-            const toSq = packed & 127;
-            if (!targetMask[toSq]) continue;
-            const targetCode = squareCodes[toSq];
-            if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-            }
-        }
-        return;
-    }
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed >>> 7] !== 0) continue;
-        const toSq = packed & 127;
-        const targetCode = squareCodes[toSq];
-        if (targetCode === 0 || (targetCode < 8) !== isRed) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendUnblockedCaptures = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const toSq = destData[i];
-        const targetCode = squareCodes[toSq];
-        if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendUnblockedQuiets = (moves, fromSq, destData, destStart, destEnd, squareCodes) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const toSq = destData[i];
-        if (squareCodes[toSq] === 0) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendUnblockedMoves = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask) => {
-    if (targetMask) {
-        for (let i = destStart; i < destEnd; i++) {
-            const toSq = destData[i];
-            if (!targetMask[toSq]) continue;
-            const targetCode = squareCodes[toSq];
-            if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-            }
-        }
-        return;
-    }
-    for (let i = destStart; i < destEnd; i++) {
-        const toSq = destData[i];
-        const targetCode = squareCodes[toSq];
-        if (targetCode === 0 || (targetCode < 8) !== isRed) {
-            moves[scratchMoveCount++] = (fromSq << 7) | toSq;
-        }
-    }
-};
-
-const appendSearchShortMoves = (
-    moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, capturesOnly, blocked, targetMask = null, quietsOnly = false
-) => {
-    if (blocked) {
-        if (capturesOnly) {
-            appendBlockedCaptures(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed);
-            return;
-        }
-        if (quietsOnly) {
-            appendBlockedQuiets(moves, fromSq, destData, destStart, destEnd, squareCodes);
-            return;
-        }
-        appendBlockedMoves(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask);
-        return;
-    }
-    if (capturesOnly) {
-        appendUnblockedCaptures(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed);
-        return;
-    }
-    if (quietsOnly) {
-        appendUnblockedQuiets(moves, fromSq, destData, destStart, destEnd, squareCodes);
-        return;
-    }
-    appendUnblockedMoves(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask);
-};
-
-const appendHorseCaptures = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed & 127] !== 0) continue;
-        const d0 = (packed >>> 7) & 127;
-        const targetCode = squareCodes[d0];
-        if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-            moves[scratchMoveCount++] = (fromSq << 7) | d0;
-        }
-        const d1 = packed >>> 14;
-        if (d1 !== HORSE_NO_DEST) {
-            const targetCode = squareCodes[d1];
-            if (targetCode !== 0 && (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | d1;
-            }
-        }
-    }
-};
-
-const appendHorseQuiets = (moves, fromSq, destData, destStart, destEnd, squareCodes) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed & 127] !== 0) continue;
-        const d0 = (packed >>> 7) & 127;
-        if (squareCodes[d0] === 0) {
-            moves[scratchMoveCount++] = (fromSq << 7) | d0;
-        }
-        const d1 = packed >>> 14;
-        if (d1 !== HORSE_NO_DEST && squareCodes[d1] === 0) {
-            moves[scratchMoveCount++] = (fromSq << 7) | d1;
-        }
-    }
-};
-
-const appendHorseMoves = (moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (squareCodes[packed & 127] !== 0) continue;
-        const d0 = (packed >>> 7) & 127;
-        if (!targetMask || targetMask[d0]) {
-            const targetCode = squareCodes[d0];
-            if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | d0;
-            }
-        }
-        const d1 = packed >>> 14;
-        if (d1 !== HORSE_NO_DEST && (!targetMask || targetMask[d1])) {
-            const targetCode = squareCodes[d1];
-            if (targetCode === 0 || (targetCode < 8) !== isRed) {
-                moves[scratchMoveCount++] = (fromSq << 7) | d1;
-            }
-        }
-    }
-};
-
-const appendHorsePseudoMoves = (
-    moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, capturesOnly, targetMask, quietsOnly
-) => {
-    if (capturesOnly) {
-        appendHorseCaptures(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed);
-        return;
-    }
-    if (quietsOnly) {
-        appendHorseQuiets(moves, fromSq, destData, destStart, destEnd, squareCodes);
-        return;
-    }
-    appendHorseMoves(moves, fromSq, destData, destStart, destEnd, squareCodes, isRed, targetMask);
-};
-
-const appendLineEmpties = (moves, fromSq, firstSq, lastSq, stride, targetMask) => {
-    if (stride > 0) {
-        for (let sq = firstSq; sq <= lastSq; sq += stride) {
-            if (!targetMask || targetMask[sq]) {
-                moves[scratchMoveCount++] = (fromSq << 7) | sq;
-            }
-        }
-    } else {
-        for (let sq = firstSq; sq >= lastSq; sq += stride) {
-            if (!targetMask || targetMask[sq]) {
-                moves[scratchMoveCount++] = (fromSq << 7) | sq;
-            }
-        }
-    }
-};
-
-const appendSliderCapture = (moves, fromSq, sq, squareCodes, isRed, quietsOnly, targetMask) => {
-    if (quietsOnly) return;
-    const targetCode = squareCodes[sq];
-    if ((targetCode < 8) !== isRed && (!targetMask || targetMask[sq])) {
-        moves[scratchMoveCount++] = (fromSq << 7) | sq;
-    }
-};
-
-// 方向与 ORTH_DIRS / 射线表一致：行高列、行低列、列高行、列低行。空步从本子往外走。
-const appendOccupancyRookMoves = (
-    moves, fromSq, pieceState, isRed, capturesOnly, quietsOnly, targetMask
-) => {
-    const squareCodes = pieceState.squareCodes;
-    const r = SQ_ROW[fromSq];
-    const c = SQ_COL[fromSq];
-    const rankKey = c * RANK_OCC_COUNT + pieceState.rowOccupancy[r];
-    const fileKey = r * FILE_OCC_COUNT + pieceState.colOccupancy[c];
-
-    const t0 = RANK_FIRST_HIGH[rankKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq + 1, r * 9 + (t0 === 255 ? 8 : t0 - 1), 1, targetMask
-        );
-    }
-    if (t0 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, r * 9 + t0, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t1 = RANK_FIRST_LOW[rankKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq - 1, r * 9 + (t1 === 255 ? 0 : t1 + 1), -1, targetMask
-        );
-    }
-    if (t1 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, r * 9 + t1, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t2 = FILE_FIRST_HIGH[fileKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq + 9, (t2 === 255 ? 9 : t2 - 1) * 9 + c, 9, targetMask
-        );
-    }
-    if (t2 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, t2 * 9 + c, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t3 = FILE_FIRST_LOW[fileKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq - 9, (t3 === 255 ? 0 : t3 + 1) * 9 + c, -9, targetMask
-        );
-    }
-    if (t3 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, t3 * 9 + c, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-};
-
-const appendOccupancyCannonMoves = (
-    moves, fromSq, pieceState, isRed, capturesOnly, quietsOnly, targetMask
-) => {
-    const squareCodes = pieceState.squareCodes;
-    const r = SQ_ROW[fromSq];
-    const c = SQ_COL[fromSq];
-    const rankKey = c * RANK_OCC_COUNT + pieceState.rowOccupancy[r];
-    const fileKey = r * FILE_OCC_COUNT + pieceState.colOccupancy[c];
-
-    const t0 = RANK_FIRST_HIGH[rankKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq + 1, r * 9 + (t0 === 255 ? 8 : t0 - 1), 1, targetMask
-        );
-    }
-    const s0 = RANK_SECOND_HIGH[rankKey];
-    if (s0 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, r * 9 + s0, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t1 = RANK_FIRST_LOW[rankKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq - 1, r * 9 + (t1 === 255 ? 0 : t1 + 1), -1, targetMask
-        );
-    }
-    const s1 = RANK_SECOND_LOW[rankKey];
-    if (s1 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, r * 9 + s1, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t2 = FILE_FIRST_HIGH[fileKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq + 9, (t2 === 255 ? 9 : t2 - 1) * 9 + c, 9, targetMask
-        );
-    }
-    const s2 = FILE_SECOND_HIGH[fileKey];
-    if (s2 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, s2 * 9 + c, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-
-    const t3 = FILE_FIRST_LOW[fileKey];
-    if (!capturesOnly) {
-        appendLineEmpties(
-            moves, fromSq, fromSq - 9, (t3 === 255 ? 0 : t3 + 1) * 9 + c, -9, targetMask
-        );
-    }
-    const s3 = FILE_SECOND_LOW[fileKey];
-    if (s3 !== 255) {
-        appendSliderCapture(
-            moves, fromSq, s3 * 9 + c, squareCodes, isRed, quietsOnly, targetMask
-        );
-    }
-};
-
 const isOccupancyRookLegal = (fromSq, toSq, targetCode, rowOccupancy, colOccupancy) => {
     const r = SQ_ROW[fromSq];
     const c = SQ_COL[fromSq];
@@ -1476,70 +1151,41 @@ const isOccupancyCannonLegal = (fromSq, toSq, targetCode, rowOccupancy, colOccup
     return false;
 };
 
-const appendSearchPseudoMovesForPiece = (
-    moves, fromSq, pieceCode, pieceState, capturesOnly = false, targetMask = null, quietsOnly = false
-) => {
-    const squareCodes = pieceState.squareCodes;
-    const pieceType = pieceCode & 7;
-    const isRed = pieceCode < 8;
-    const colorIdx = isRed ? 0 : 1;
-
-    switch (pieceType) {
-        case 1: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            appendSearchShortMoves(
-                moves, fromSq, SEARCH_GENERAL_DEST_DATA,
-                SEARCH_GENERAL_DEST_OFF[destBase], SEARCH_GENERAL_DEST_OFF[destBase + 1],
-                squareCodes, isRed, capturesOnly, false, targetMask, quietsOnly
-            );
-            break;
+// 点棋和应将需要同时生成空着、吃子，车炮按每个方向先空着后吃子的顺序。
+const appendSearchPseudoMovesForPiece = (moves, from, code, state, targetMask = null) => {
+    const codes = state.squareCodes;
+    const isRed = code < 8;
+    const prefix = from << 7;
+    if ((code & 3) === 2) { // 车、炮
+        const r = SQ_ROW[from], c = SQ_COL[from];
+        const cannon = (code >>> 2) & 1;
+        const rank = RANK_LINES[(c + cannon * COLS) * RANK_OCC_COUNT + state.rowOccupancy[r]];
+        const file = FILE_LINES[(r + cannon * ROWS) * FILE_OCC_COUNT + state.colOccupancy[c]];
+        for (let dir = 0; dir < 4; dir++) {
+            const horizontal = dir < 2;
+            const step = dir & 1 ? -1 : 1;
+            const stride = horizontal ? 1 : COLS;
+            const base = horizontal ? r * COLS : c;
+            const line = horizontal ? rank : file;
+            const limit = horizontal ? COLS : ROWS;
+            const origin = horizontal ? c : r;
+            for (let pos = origin + step; pos >= 0 && pos < limit; pos += step) {
+                const sq = base + pos * stride;
+                if (codes[sq]) break;
+                if (!targetMask || targetMask[sq]) moves[scratchMoveCount++] = prefix | sq;
+            }
+            const to = base + ((line >>> ((dir & 1) * 7)) & 127);
+            if (to < REL_SQUARES && (!targetMask || targetMask[to]) && (codes[to] < 8) !== isRed) {
+                moves[scratchMoveCount++] = prefix | to;
+            }
         }
-        case 5: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            appendSearchShortMoves(
-                moves, fromSq, SEARCH_ADVISOR_DEST_DATA,
-                SEARCH_ADVISOR_DEST_OFF[destBase], SEARCH_ADVISOR_DEST_OFF[destBase + 1],
-                squareCodes, isRed, capturesOnly, false, targetMask, quietsOnly
-            );
-            break;
-        }
-        case 4: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            appendSearchShortMoves(
-                moves, fromSq, SEARCH_ELEPHANT_DEST_DATA,
-                SEARCH_ELEPHANT_DEST_OFF[destBase], SEARCH_ELEPHANT_DEST_OFF[destBase + 1],
-                squareCodes, isRed, capturesOnly, true, targetMask, quietsOnly
-            );
-            break;
-        }
-        case 3:
-            appendHorsePseudoMoves(
-                moves, fromSq, SEARCH_HORSE_DEST_DATA,
-                SEARCH_HORSE_DEST_OFF[fromSq], SEARCH_HORSE_DEST_OFF[fromSq + 1],
-                squareCodes, isRed, capturesOnly, targetMask, quietsOnly
-            );
-            break;
-        case 7: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            appendSearchShortMoves(
-                moves, fromSq, SEARCH_SOLDIER_DEST_DATA,
-                SEARCH_SOLDIER_DEST_OFF[destBase], SEARCH_SOLDIER_DEST_OFF[destBase + 1],
-                squareCodes, isRed, capturesOnly, false, targetMask, quietsOnly
-            );
-            break;
-        }
-        case 2:
-            appendOccupancyRookMoves(
-                moves, fromSq, pieceState, isRed, capturesOnly, quietsOnly, targetMask
-            );
-            break;
-        case 6:
-            appendOccupancyCannonMoves(
-                moves, fromSq, pieceState, isRed, capturesOnly, quietsOnly, targetMask
-            );
-            break;
-        default:
-            break;
+        return;
+    }
+    const key = code * REL_SQUARES + from;
+    for (let i = LEAF_OFF[key], n = LEAF_OFF[key + 1]; i < n; i++) {
+        const packed = LEAF_DEST[i], to = packed & 127;
+        if ((targetMask && !targetMask[to]) || codes[(packed >>> 7) & 127]) continue;
+        if (!codes[to] || (codes[to] < 8) !== isRed) moves[scratchMoveCount++] = prefix | to;
     }
 };
 
@@ -1712,10 +1358,10 @@ const generateCheckEvasions = (moves, currentPlayer, pieceState, checkInfo) => {
         const slot = scratchOwnScanSlots[i];
         const sq = slotToSquare[slot];
         if (sq === generalSq || isCannonScreenSquare(sq, checkInfo)) {
-            appendSearchPseudoMovesForPiece(moves, sq, slotCodes[slot], pieceState, false);
+            appendSearchPseudoMovesForPiece(moves, sq, slotCodes[slot], pieceState);
         } else if (resolveCount > 0) {
             appendSearchPseudoMovesForPiece(
-                moves, sq, slotCodes[slot], pieceState, false, evasionResolveMask
+                moves, sq, slotCodes[slot], pieceState, evasionResolveMask
             );
         }
     }
@@ -1782,67 +1428,92 @@ const collectCaptureSlotsInScanOrder = (state, isRed) => {
     return n;
 };
 
-const appendGeneratedStagedMoves = (
-    moves, start, currentPlayer, pieceState, capturesOnly, quietsOnly
-) => {
-    const slotCodes = pieceState.slotCodes;
-    const slotToSquare = pieceState.slotToSquare;
-    const squareCodes = pieceState.squareCodes;
-    const materialValues = pieceState.materialValues;
-    scratchMoveCount = start;
-    const isRed = currentPlayer === SIDE_RED;
-    const slots = capturesOnly ? captureScanSlots : scratchOwnScanSlots;
-    const n = capturesOnly
-        ? collectCaptureSlotsInScanOrder(pieceState, isRed)
-        : collectOwnSlotsInScanOrder(pieceState, isRed);
-    if (start === 0) {
-        for (let i = 0; i < n; i++) {
-            const slot = slots[i];
-            const pieceStart = scratchMoveCount;
-            const pieceCode = slotCodes[slot];
-            appendSearchPseudoMovesForPiece(
-                moves, slotToSquare[slot], pieceCode, pieceState,
-                capturesOnly, null, quietsOnly
-            );
-            const moverValue = materialValues[pieceCode & 7];
-            const pieceEnd = scratchMoveCount;
-            for (let index = pieceStart; index < pieceEnd; index++) {
-                const move = moves[index];
-                let score = getHistoryScore(move);
-                if (capturesOnly) {
-                    score += materialValues[squareCodes[move & MOVE_TO_MASK] & 7] * 16 - moverValue;
-                }
-                sortMoveScoreScratch[index] = score;
-            }
-        }
-        return;
-    }
-    const special0 = moves[0];
-    const special1 = start > 1 ? moves[1] : -1;
-    const special2 = start > 2 ? moves[2] : -1;
+// 分阶段搜索复用叶评估的射线和短步表。保留扫描及方向顺序，保证同分时的稳定排序。
+const appendCaptures = (moves, end, state, isRed, slots, n) => {
+    const codes = state.squareCodes;
     for (let i = 0; i < n; i++) {
         const slot = slots[i];
-        const pieceStart = scratchMoveCount;
-        const pieceCode = slotCodes[slot];
-        appendSearchPseudoMovesForPiece(
-            moves, slotToSquare[slot], pieceCode, pieceState,
-            capturesOnly, null, quietsOnly
-        );
-        const moverValue = materialValues[pieceCode & 7];
-        const pieceEnd = scratchMoveCount;
-        let write = pieceStart;
-        for (let read = pieceStart; read < pieceEnd; read++) {
-            const move = moves[read];
-            if (move === special0 || move === special1 || move === special2) continue;
-            let score = getHistoryScore(move);
-            if (capturesOnly) {
-                score += materialValues[squareCodes[move & MOVE_TO_MASK] & 7] * 16 - moverValue;
+        const from = state.slotToSquare[slot];
+        const code = state.slotCodes[slot];
+        const prefix = from << 7;
+        if ((code & 3) === 2) { // 车、炮
+            const r = SQ_ROW[from], c = SQ_COL[from];
+            const cannon = (code >>> 2) & 1;
+            const rank = RANK_LINES[(c + cannon * COLS) * RANK_OCC_COUNT + state.rowOccupancy[r]];
+            const file = FILE_LINES[(r + cannon * ROWS) * FILE_OCC_COUNT + state.colOccupancy[c]];
+            const right = r * COLS + (rank & 127), left = r * COLS + ((rank >>> 7) & 127);
+            const down = c + (file & 127), up = c + ((file >>> 7) & 127);
+            if (right < REL_SQUARES && (codes[right] < 8) !== isRed) moves[end++] = prefix | right;
+            if (left < REL_SQUARES && (codes[left] < 8) !== isRed) moves[end++] = prefix | left;
+            if (down < REL_SQUARES && (codes[down] < 8) !== isRed) moves[end++] = prefix | down;
+            if (up < REL_SQUARES && (codes[up] < 8) !== isRed) moves[end++] = prefix | up;
+        } else {
+            const key = code * REL_SQUARES + from;
+            for (let j = LEAF_OFF[key], limit = LEAF_OFF[key + 1]; j < limit; j++) {
+                const packed = LEAF_DEST[j];
+                const to = packed & 127;
+                const target = codes[to];
+                if (target === 0 || (target < 8) === isRed) continue;
+                if (!codes[(packed >>> 7) & 127]) moves[end++] = prefix | to;
             }
-            moves[write] = move;
-            sortMoveScoreScratch[write++] = score;
         }
-        scratchMoveCount = write;
     }
+    return end;
+};
+
+const appendQuiets = (moves, end, state, slots, n) => {
+    const codes = state.squareCodes;
+    for (let i = 0; i < n; i++) {
+        const slot = slots[i];
+        const from = state.slotToSquare[slot];
+        const code = state.slotCodes[slot];
+        const prefix = from << 7;
+        if ((code & 3) === 2) { // 车、炮
+            const r = SQ_ROW[from], c = SQ_COL[from];
+            // 车炮的空着相同，按行正、行负、列正、列负从近到远生成。
+            const rankMask = RANK_ROOK_CONTROL[c * RANK_OCC_COUNT + state.rowOccupancy[r]];
+            const fileMask = FILE_ROOK_CONTROL[r * FILE_OCC_COUNT + state.colOccupancy[c]];
+            for (let j = c + 1; rankMask & (1 << j); j++) moves[end++] = prefix | (r * COLS + j);
+            for (let j = c - 1; rankMask & (1 << j); j--) moves[end++] = prefix | (r * COLS + j);
+            for (let j = r + 1; fileMask & (1 << j); j++) moves[end++] = prefix | (c + j * COLS);
+            for (let j = r - 1; fileMask & (1 << j); j--) moves[end++] = prefix | (c + j * COLS);
+        } else {
+            const key = code * REL_SQUARES + from;
+            for (let j = LEAF_OFF[key], limit = LEAF_OFF[key + 1]; j < limit; j++) {
+                const packed = LEAF_DEST[j];
+                const to = packed & 127;
+                const target = codes[to];
+                if (target !== 0) continue;
+                if (!codes[(packed >>> 7) & 127]) moves[end++] = prefix | to;
+            }
+        }
+    }
+    return end;
+};
+
+const appendGeneratedStagedMoves = (moves, start, currentPlayer, state, capturesOnly) => {
+    const isRed = currentPlayer === SIDE_RED;
+    const slots = capturesOnly ? captureScanSlots : scratchOwnScanSlots;
+    const n = capturesOnly ? collectCaptureSlotsInScanOrder(state, isRed) : collectOwnSlotsInScanOrder(state, isRed);
+    const codes = state.squareCodes;
+    const end = capturesOnly
+        ? appendCaptures(moves, start, state, isRed, slots, n)
+        : appendQuiets(moves, start, state, slots, n);
+    // 阶段前缀为 TT、两条杀手着，安静着阶段还可能有吃子（不会与安静着重复）。
+    const special0 = start > 0 ? moves[0] : -1;
+    const special1 = start > 1 ? moves[1] : -1;
+    const special2 = start > 2 ? moves[2] : -1;
+    const values = state.materialValues;
+    let write = start;
+    for (let read = start; read < end; read++) {
+        const move = moves[read];
+        if (move === special0 || move === special1 || move === special2) continue;
+        let score = getHistoryScore(move);
+        if (capturesOnly) score += values[codes[move & MOVE_TO_MASK] & 7] * 16 - values[codes[move >>> 7] & 7];
+        moves[write] = move;
+        sortMoveScoreScratch[write++] = score;
+    }
+    scratchMoveCount = write;
 };
 
 const appendValidatedStagedSpecial = (moves, move, pieceState, currentPlayer, quietOnly) => {
@@ -1886,14 +1557,14 @@ const appendTrueStagedMoves = (
         }
         return added;
     } else if (stage === 2) {
-        appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, true, false);
+        appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, true);
     } else if (stage === 3) {
         // 到安静着阶段才为浅层节点建立检查点，摊薄同一父局面下多次叶评估的成本。
         // 深层节点若已刷新，dirty 已归零。这里不改变候选着法和顺序。
         if (leafPly >= 0 && leafPly < leafDirtySlots.length && leafDirtySlots[leafPly]) {
             advanceLeafCheckpoint(pieceState, leafFrameAtPly[leafPly] + 1);
         }
-        appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, false, true);
+        appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, false);
     }
 
     sortRangeStagedMoves(moves, start, scratchMoveCount);
@@ -2310,6 +1981,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     const colOccupancy = pieceState.colOccupancy;
     const relations = scratchLeafRelations;
     const indices = pieceState.relationIndex;
+    const attacks = pieceState.attackBits;
     // 每个叶子都要清一次关系缓冲。fill() 是内建函数调用，实测比这 32 次内联写入慢；
     // 写成循环或抽成函数也都比展开慢。
     const pairs = scratchLeafRelationPairs;
@@ -2328,12 +2000,13 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     let attackedTargetMask = 0;
     let palaceSources = 0;
 
+    // 贡献只做整数求和和按位或，按高位遍历可直接从掩码取得槽号。
     let sliders = sourceMask & pieceState.sliderMask;
     sourceMask ^= sliders;
     while (sliders) {
-        const bit = sliders & -sliders;
+        const slot = 31 - Math.clz32(sliders);
+        const bit = 1 << slot;
         sliders ^= bit;
-        const slot = 31 - Math.clz32(bit);
         const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
         const color = pieceCode >>> 3;
@@ -2343,16 +2016,15 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const rankLine = RANK_LINES[(c + cannon * COLS) * RANK_OCC_COUNT + rowOccupancy[r]];
         const fileLine = FILE_LINES[(r + cannon * ROWS) * FILE_OCC_COUNT + colOccupancy[c]];
         const mobilityValue = ((rankLine >>> 14) & 15) + ((fileLine >>> 14) & 15);
-        const t0 = indices[side + squareToSlot[r * COLS + (rankLine & 127)]];
-        const t1 = indices[side + squareToSlot[r * COLS + ((rankLine >>> 7) & 127)]];
-        const t2 = indices[side + squareToSlot[c + (fileLine & 127)]];
-        const t3 = indices[side + squareToSlot[c + ((fileLine >>> 7) & 127)]];
-        relations[t0] |= bit;
-        relations[t1] |= bit;
-        relations[t2] |= bit;
-        relations[t3] |= bit;
-        attackedTargetMask |= LEAF_ATTACK_BIT[t0] | LEAF_ATTACK_BIT[t1] |
-            LEAF_ATTACK_BIT[t2] | LEAF_ATTACK_BIT[t3];
+        const t0 = side + squareToSlot[r * COLS + (rankLine & 127)];
+        const t1 = side + squareToSlot[r * COLS + ((rankLine >>> 7) & 127)];
+        const t2 = side + squareToSlot[c + (fileLine & 127)];
+        const t3 = side + squareToSlot[c + ((fileLine >>> 7) & 127)];
+        relations[indices[t0]] |= bit;
+        relations[indices[t1]] |= bit;
+        relations[indices[t2]] |= bit;
+        relations[indices[t3]] |= bit;
+        attackedTargetMask |= attacks[t0] | attacks[t1] | attacks[t2] | attacks[t3];
         // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
         const fileBits = (fileLine >>> (25 - color * 7)) & 7;
         const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
@@ -2372,9 +2044,9 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         }
     }
     while (sourceMask) {
-        const bit = sourceMask & -sourceMask;
+        const slot = 31 - Math.clz32(sourceMask);
+        const bit = 1 << slot;
         sourceMask ^= bit;
-        const slot = 31 - Math.clz32(bit);
         const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
         const color = pieceCode >>> 3;
@@ -2390,9 +2062,9 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             const empty = target >>> 31; // 仅空格为 -1
             mobilityValue += empty;
             palace |= (empty & (packed >>> 14)) << (sq & 31);
-            const index = indices[side + target];
-            relations[index] |= bit;
-            attackedTargetMask |= LEAF_ATTACK_BIT[index];
+            const index = side + target;
+            relations[indices[index]] |= bit;
+            attackedTargetMask |= attacks[index];
         }
         const mobilityDelta = mobilityValue - baseMobility[slot];
         if (color === 0) {
@@ -2454,9 +2126,9 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     let blackMobility = base.blackMobility + scratchLeafTotals[5];
     let captured = base.alive & ~alive;
     while (captured) {
-        const bit = captured & -captured;
+        const slot = 31 - Math.clz32(captured);
+        const bit = 1 << slot;
         captured ^= bit;
-        const slot = 31 - Math.clz32(bit);
         if (state.slotCodes[slot] < 8) redMobility -= baseMobility[slot];
         else blackMobility -= baseMobility[slot];
     }
@@ -2527,9 +2199,9 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     let redMobility = frame.redMobility, blackMobility = frame.blackMobility;
     let captured = frame.alive & ~aliveMask;
     while (captured) {
-        const bit = captured & -captured;
+        const slot = 31 - Math.clz32(captured);
+        const bit = 1 << slot;
         captured ^= bit;
-        const slot = 31 - Math.clz32(bit);
         if (pieceState.slotCodes[slot] < 8) redMobility -= frame.mobility[slot];
         else blackMobility -= frame.mobility[slot];
     }
@@ -2537,9 +2209,9 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     scratchLeafTotals[5] += blackMobility;
     let palaceSources = keep & frame.palaceSources;
     while (palaceSources) {
-        const bit = palaceSources & -palaceSources;
+        const slot = 31 - Math.clz32(palaceSources);
+        const bit = 1 << slot;
         palaceSources ^= bit;
-        const slot = 31 - Math.clz32(bit);
         scratchLeafPalaceAttack[pieceState.slotCodes[slot] >>> 3] |= frame.palace[slot];
     }
     if (searchProfile) perfStats.leafRelationsMs += performance.now() - relationStart;
@@ -2991,7 +2663,7 @@ const getValidMovesFromSq = (fromSq, inCheck, checkInfo) => {
   const side = pieceCode < 8 ? SIDE_RED : SIDE_BLACK;
   const encoded = scratchLegalEncoded;
   scratchMoveCount = 0;
-  appendSearchPseudoMovesForPiece(encoded, fromSq, pieceCode, state, false);
+  appendSearchPseudoMovesForPiece(encoded, fromSq, pieceCode, state);
   const count = scratchMoveCount;
   for (let i = 0; i < count; i++) encoded[i] &= MOVE_TO_MASK;
   return filterLegalMoves(fromSq, side, encoded, count, inCheck, checkInfo);
