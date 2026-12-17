@@ -167,10 +167,6 @@ let scratchLeafAttackedTargetMask = 0;
 let scratchLeafKnownThreat = 0;
 let scratchLeafGuardedCount = 0;
 const scratchOwnScanSlots = new Uint8Array(32);
-let occupancyScanGen = 0;
-let ownScanCacheGen = -1;
-let ownScanCacheRed = -1;
-let ownScanCacheN = 0;
 
 let activeSearchPieceState = null;
 let activeSearchInitiator = SIDE_RED;
@@ -226,14 +222,14 @@ const createEmptySearchPieceState = () => ({
     squareCodes: new Uint8Array(REL_SQUARES + 1),
     rowOccupancy: new Uint16Array(ROWS),
     colOccupancy: new Uint16Array(COLS),
-    redRowOccupancy: new Uint16Array(ROWS),
-    blackRowOccupancy: new Uint16Array(ROWS),
     slotCodes: new Uint8Array(32),
     slotMaterial: new Int16Array(32),
+    signedMaterial: new Int16Array(32),
     unguardedThreat: new Int16Array(32),
     slotToSquare: new Uint8Array(32),
-    redAliveMask: 0,
-    blackAliveMask: 0,
+    // 槽号和颜色固定，吃子、撤销只翻转 alive 中的一位。
+    redSlots: 0,
+    alive: 0,
     nullMoveMaterialMask: 0,
     sliderMask: 0,
     generalSlotMask: 0,
@@ -251,8 +247,6 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     const squareCodes = state.squareCodes;
     const rowOccupancy = state.rowOccupancy;
     const colOccupancy = state.colOccupancy;
-    const redRowOccupancy = state.redRowOccupancy;
-    const blackRowOccupancy = state.blackRowOccupancy;
     const slotCodes = state.slotCodes;
     const slotMaterial = state.slotMaterial;
     const slotToSquare = state.slotToSquare;
@@ -264,8 +258,6 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     squareCodes.fill(0);
     rowOccupancy.fill(0);
     colOccupancy.fill(0);
-    redRowOccupancy.fill(0);
-    blackRowOccupancy.fill(0);
     slotCodes.fill(0);
     slotMaterial.fill(0);
     slotToSquare.fill(0);
@@ -276,8 +268,8 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     let redGeneralSq = -1;
     let blackGeneralSq = -1;
     let evalVerificationHash = 0;
-    let redAliveMask = 0;
-    let blackAliveMask = 0;
+    let redSlots = 0;
+    let alive = 0;
     let nullMoveMaterialMask = 0;
     let sliderMask = 0;
     let generalSlotMask = 0;
@@ -289,6 +281,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const slot = slotCount++;
             const pieceType = code & 7;
             const slotBit = 1 << slot;
+            alive |= slotBit;
             slotCodes[slot] = code;
             const side = code >>> 3;
             // 目标槽固定，关系下标和攻击位可并行查表，避免先查下标再取位。
@@ -308,6 +301,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const materialValue = materialValues[pieceType];
             // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
             slotMaterial[slot] = materialValue;
+            state.signedMaterial[slot] = code < 8 ? materialValue : -materialValue;
             const unguarded = pieceType === 1 ? CHECK_BONUS : materialValue;
             state.unguardedThreat[slot] = code < 8 ? -unguarded : unguarded;
             if (pieceType === 2 || pieceType === 6) sliderMask |= slotBit;
@@ -315,22 +309,19 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
                 if (pieceType === 1) redGeneralSq = sq;
-                redAliveMask |= slotBit;
-                redRowOccupancy[r] |= 1 << c;
+                redSlots |= slotBit;
                 netMaterial += materialValue;
                 netPosition += positionValue;
             } else {
                 if (pieceType === 1) blackGeneralSq = sq;
-                blackAliveMask |= slotBit;
-                blackRowOccupancy[r] |= 1 << c;
                 netMaterial -= materialValue;
                 netPosition -= positionValue;
             }
         }
     }
     state.board = board;
-    state.redAliveMask = redAliveMask;
-    state.blackAliveMask = blackAliveMask;
+    state.redSlots = redSlots;
+    state.alive = alive;
     state.nullMoveMaterialMask = nullMoveMaterialMask;
     state.sliderMask = sliderMask;
     state.generalSlotMask = generalSlotMask;
@@ -340,7 +331,6 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.blackGeneralSq = blackGeneralSq;
     state.evalVerificationHash = evalVerificationHash;
     state.slotCount = slotCount;
-    occupancyScanGen++;
     return state;
 };
 
@@ -375,42 +365,27 @@ const makeSearchMove = (state, fromSq, toSq, moverCode, capturedCode) => {
     const toC = SQ_COL[toSq];
     const moverSlot = state.squareToSlot[fromSq];
     const capturedSlot = state.squareToSlot[toSq];
-    const moverIsRed = moverCode < 8;
-    const moverRowOccupancy = moverIsRed ? state.redRowOccupancy : state.blackRowOccupancy;
     scratchSearchUndoMoverSlot = moverSlot;
     scratchSearchUndoCapturedSlot = capturedSlot;
-    occupancyScanGen++;
     state.rowOccupancy[fromR] ^= 1 << fromC;
     state.colOccupancy[fromC] ^= 1 << fromR;
-    moverRowOccupancy[fromR] ^= 1 << fromC;
     const moverFrom = (moverCode << 8) | (fromSq << 1);
     const moverTo = (moverCode << 8) | (toSq << 1);
     state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[moverFrom] ^ SEARCH_PIECE_SQUARE[moverTo];
     state.netPosition += SEARCH_PIECE_SQUARE[moverTo + 1] - SEARCH_PIECE_SQUARE[moverFrom + 1];
     if (capturedSlot >= 0) {
-        const capturedIsRed = capturedCode < 8;
-        const capturedBit = 1 << capturedSlot;
-        if (capturedIsRed) state.redAliveMask &= ~capturedBit;
-        else state.blackAliveMask &= ~capturedBit;
+        state.alive ^= 1 << capturedSlot;
         const capturedAt = (capturedCode << 8) | (toSq << 1);
         state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
         state.netPosition -= SEARCH_PIECE_SQUARE[capturedAt + 1];
-        const capturedMaterial = state.materialValues[capturedCode & 7];
-        if (capturedIsRed) state.netMaterial -= capturedMaterial;
-        else state.netMaterial += capturedMaterial;
+        state.netMaterial -= state.signedMaterial[capturedSlot];
         if ((capturedCode & 7) === 1) {
-            if (capturedIsRed) state.redGeneralSq = -1;
+            if (capturedCode < 8) state.redGeneralSq = -1;
             else state.blackGeneralSq = -1;
         }
-        const capturedRowOccupancy = capturedIsRed
-            ? state.redRowOccupancy
-            : state.blackRowOccupancy;
-        capturedRowOccupancy[toR] ^= 1 << toC;
-        moverRowOccupancy[toR] ^= 1 << toC;
     } else {
         state.rowOccupancy[toR] ^= 1 << toC;
         state.colOccupancy[toC] ^= 1 << toR;
-        moverRowOccupancy[toR] ^= 1 << toC;
     }
     state.slotToSquare[moverSlot] = toSq;
     state.squareToSlot[fromSq] = -1;
@@ -418,7 +393,7 @@ const makeSearchMove = (state, fromSq, toSq, moverCode, capturedCode) => {
     state.squareCodes[fromSq] = 0;
     state.squareCodes[toSq] = moverCode;
     if ((moverCode & 7) === 1) {
-        if (moverIsRed) state.redGeneralSq = toSq;
+        if (moverCode < 8) state.redGeneralSq = toSq;
         else state.blackGeneralSq = toSq;
     }
 };
@@ -430,42 +405,27 @@ const unmakeSearchMove = (
     const fromC = SQ_COL[fromSq];
     const toR = SQ_ROW[toSq];
     const toC = SQ_COL[toSq];
-    const moverIsRed = moverCode < 8;
-    const moverRowOccupancy = moverIsRed ? state.redRowOccupancy : state.blackRowOccupancy;
-    occupancyScanGen++;
     state.rowOccupancy[fromR] ^= 1 << fromC;
     state.colOccupancy[fromC] ^= 1 << fromR;
-    moverRowOccupancy[fromR] ^= 1 << fromC;
     const moverFrom = (moverCode << 8) | (fromSq << 1);
     const moverTo = (moverCode << 8) | (toSq << 1);
     state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[moverFrom] ^ SEARCH_PIECE_SQUARE[moverTo];
     state.netPosition += SEARCH_PIECE_SQUARE[moverFrom + 1] - SEARCH_PIECE_SQUARE[moverTo + 1];
     if (capturedSlot >= 0) {
-        const capturedIsRed = capturedCode < 8;
-        const capturedBit = 1 << capturedSlot;
-        if (capturedIsRed) state.redAliveMask |= capturedBit;
-        else state.blackAliveMask |= capturedBit;
+        state.alive ^= 1 << capturedSlot;
         const capturedAt = (capturedCode << 8) | (toSq << 1);
         state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
         state.netPosition += SEARCH_PIECE_SQUARE[capturedAt + 1];
-        const capturedMaterial = state.materialValues[capturedCode & 7];
-        if (capturedIsRed) state.netMaterial += capturedMaterial;
-        else state.netMaterial -= capturedMaterial;
+        state.netMaterial += state.signedMaterial[capturedSlot];
         state.squareToSlot[toSq] = capturedSlot;
         state.squareCodes[toSq] = capturedCode;
         if ((capturedCode & 7) === 1) {
-            if (capturedIsRed) state.redGeneralSq = toSq;
+            if (capturedCode < 8) state.redGeneralSq = toSq;
             else state.blackGeneralSq = toSq;
         }
-        const capturedRowOccupancy = capturedIsRed
-            ? state.redRowOccupancy
-            : state.blackRowOccupancy;
-        moverRowOccupancy[toR] ^= 1 << toC;
-        capturedRowOccupancy[toR] ^= 1 << toC;
     } else {
         state.rowOccupancy[toR] ^= 1 << toC;
         state.colOccupancy[toC] ^= 1 << toR;
-        moverRowOccupancy[toR] ^= 1 << toC;
         state.squareToSlot[toSq] = -1;
         state.squareCodes[toSq] = 0;
     }
@@ -473,7 +433,7 @@ const unmakeSearchMove = (
     state.squareToSlot[fromSq] = moverSlot;
     state.squareCodes[fromSq] = moverCode;
     if ((moverCode & 7) === 1) {
-        if (moverIsRed) state.redGeneralSq = fromSq;
+        if (moverCode < 8) state.redGeneralSq = fromSq;
         else state.blackGeneralSq = fromSq;
     }
 };
@@ -875,10 +835,10 @@ for (let king = 0; king < REL_SQUARES; king++) {
 
 const collectPinnedGuardSlots = (state, interest = 0xffffffff) => {
     const squareCodes = state.squareCodes;
-    const red = state.redAliveMask;
+    const red = state.redSlots;
     const redKing = state.redGeneralSq;
     const blackKing = state.blackGeneralSq;
-    let guards = interest & (red | state.blackAliveMask) & ~state.generalSlotMask;
+    let guards = interest & state.alive & ~state.generalSlotMask;
     let pins = 0;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
@@ -1022,45 +982,22 @@ const snapshotLeafWeights = () => {
         leafWThreat === 1 && leafWSafety === 1 && leafWMobility === 1;
 };
 
-const collectOwnSlotsInScanOrder = (pieceState, isRed) => {
-    if (
-        ownScanCacheGen === occupancyScanGen &&
-        ownScanCacheRed === (isRed ? 1 : 0)
-    ) {
-        return ownScanCacheN;
-    }
-    const squareToSlot = pieceState.squareToSlot;
-    const rowOccupancy = isRed ? pieceState.redRowOccupancy : pieceState.blackRowOccupancy;
-    const slots = scratchOwnScanSlots;
+// 仅应将和安静着需要扫描己方棋子。按原行列顺序遍历占位格，避免每步维护两份分色行表。
+// 占位格必为活子。对方棋子不推进写指针，下一项会覆盖它。
+const collectOwnSlotsInScanOrder = (state, isRed) => {
+    const own = isRed ? state.redSlots : ~state.redSlots;
     let n = 0;
-    if (isRed) {
-        for (let r = 0; r < ROWS; r++) {
-            let bits = rowOccupancy[r];
-            if (bits === 0) continue;
-            const row = r * 9;
-            while (bits !== 0) {
-                const bit = bits & -bits;
-                bits ^= bit;
-                const slot = squareToSlot[row + (31 - Math.clz32(bit))];
-                slots[n++] = slot;
-            }
-        }
-    } else {
-        for (let r = ROWS - 1; r >= 0; r--) {
-            let bits = rowOccupancy[r];
-            if (bits === 0) continue;
-            const row = r * 9;
-            while (bits !== 0) {
-                const bit = bits & -bits;
-                bits ^= bit;
-                const slot = squareToSlot[row + (31 - Math.clz32(bit))];
-                slots[n++] = slot;
-            }
+    for (let i = 0; i < ROWS; i++) {
+        const r = isRed ? i : ROWS - 1 - i;
+        let bits = state.rowOccupancy[r];
+        while (bits) {
+            const bit = bits & -bits;
+            bits ^= bit;
+            const slot = state.squareToSlot[r * COLS + 31 - Math.clz32(bit)];
+            scratchOwnScanSlots[n] = slot;
+            n += (own >>> slot) & 1;
         }
     }
-    ownScanCacheGen = occupancyScanGen;
-    ownScanCacheRed = isRed ? 1 : 0;
-    ownScanCacheN = n;
     return n;
 };
 
@@ -1396,7 +1333,7 @@ const matchesStagedPrefix = (moves, start, move) =>
 
 // 检查点上有吃子的棋子和之后变脏的棋子，才可能在当前局面吃子。
 const captureSourceMask = (state, isRed) => {
-    const alive = isRed ? state.redAliveMask : state.blackAliveMask;
+    const alive = state.alive & (isRed ? state.redSlots : ~state.redSlots);
     if (leafPly < 0 || leafPly >= leafFrameAtPly.length) return alive;
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
     return alive & (leafDirtySlots[leafPly] | frame.captureSources);
@@ -2091,7 +2028,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
 // 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = (state, frameIndex) => {
     const frame = leafCheckpoints[frameIndex];
-    const alive = state.redAliveMask | state.blackAliveMask;
+    const alive = state.alive;
     buildLeafContributions(state, alive, LEAF_NO_BASE_MOBILITY, frame);
     frame.alive = alive;
     frame.redMobility = scratchLeafTotals[2];
@@ -2115,7 +2052,7 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
 const advanceLeafCheckpoint = (state, frameIndex) => {
     const base = leafCheckpoints[leafFrameAtPly[leafPly]];
     const frame = leafCheckpoints[frameIndex];
-    const alive = state.redAliveMask | state.blackAliveMask;
+    const alive = state.alive;
     const sources = alive & leafDirtySlots[leafPly];
     const keep = alive & ~sources;
     const baseMobility = base.mobility;
@@ -2901,10 +2838,8 @@ const getHistoryScore = (move) => historyTable[move];
 
 // 仅在仍有车、马或炮时允许空步，避开最容易出现 zugzwang 的低子力残局。
 const hasNullMoveMaterial = (pieceState, color) => {
-    const aliveMask = color === SIDE_RED
-        ? pieceState.redAliveMask
-        : pieceState.blackAliveMask;
-    return (aliveMask & pieceState.nullMoveMaterialMask) !== 0;
+    const own = color === SIDE_RED ? pieceState.redSlots : ~pieceState.redSlots;
+    return (own & pieceState.alive & pieceState.nullMoveMaterialMask) !== 0;
 };
 
 // 走子后的子节点局面哈希（仅增量模式有意义；须在 make 前保存 movingPiece）
@@ -2953,7 +2888,7 @@ const evaluateLeaf = (pieceState) => {
     const slotMaterial = pieceState.slotMaterial;
     const unguardedThreat = pieceState.unguardedThreat;
     const squareCodes = pieceState.squareCodes;
-    const aliveMask = pieceState.redAliveMask | pieceState.blackAliveMask;
+    const aliveMask = pieceState.alive;
 
     searchLeafRelations(pieceState, aliveMask);
 
@@ -3282,7 +3217,7 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
 const emitCapturesFromLeafRelations = (moves, currentPlayer, pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.emitCapturesFromRelCount++;
-    const enemyMask = currentPlayer === SIDE_RED ? pieceState.blackAliveMask : pieceState.redAliveMask;
+    const enemyMask = currentPlayer === SIDE_RED ? ~pieceState.redSlots : pieceState.redSlots;
     const slotToSquare = pieceState.slotToSquare;
     const slotMaterial = pieceState.slotMaterial;
     const attackBySlot = scratchLeafAttackBySlot;
@@ -3322,10 +3257,8 @@ const QUIESCENCE_DELTA_MARGIN = 200;
 
 const maxQuiescenceVictimValue = (state, currentPlayer) => {
     if (!leafRelationScratchFresh) return state.materialValues[1];
-    const enemyAliveMask = currentPlayer === SIDE_RED
-        ? state.blackAliveMask
-        : state.redAliveMask;
-    let attacked = scratchLeafAttackedTargetMask & enemyAliveMask;
+    const enemyMask = currentPlayer === SIDE_RED ? ~state.redSlots : state.redSlots;
+    let attacked = scratchLeafAttackedTargetMask & enemyMask;
     if (attacked === 0) return 0;
     const slotMaterial = state.slotMaterial;
     let maxVictim = 0;
