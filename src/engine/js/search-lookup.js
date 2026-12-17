@@ -359,20 +359,65 @@ export const FILE_THIRD_LOW = SEARCH_FILE_LOOKUP.thirdLow;
 export const FILE_ROOK_CONTROL = SEARCH_FILE_LOOKUP.rookControl;
 export const FILE_CANNON_CONTROL = SEARCH_FILE_LOOKUP.cannonControl;
 
-// 车/炮在一条线上要查的全部结果压成一个字，叶关系每条线只读一次表：
-// bit 0-3 高位方向的目标位置，4-7 低位方向的目标位置（LINE_NO_TARGET 表示没有），
-// 8-11 空格机动力，12 起为可控制的空格位图。车的目标是第一个阻挡，炮是第二个。
-export const LINE_NO_TARGET = 15;
-const packLineWords = (lookup, high, low, control) => {
-    const words = new Uint32Array(high.length);
-    for (let key = 0; key < words.length; key++) {
-        words[key] = (high[key] === 255 ? LINE_NO_TARGET : high[key]) |
-            ((low[key] === 255 ? LINE_NO_TARGET : low[key]) << 4) |
-            (lookup.mobility[key] << 8) | (control[key] << 12);
+// 增量叶评估同表查车（前半）和炮（后半）。两个 7 位目标是相对行首/列首的格偏移，
+// 没有目标时指向 squareToSlot 的哨兵区。第 14 位起存 4 位机动数，18 位起存控制位图。
+function packLeafLines(lookup, step) {
+    const size = lookup.mobility.length;
+    const words = new Uint32Array(size * 2);
+    for (let cannon = 0; cannon <= 1; cannon++) {
+        const high = cannon ? lookup.secondHigh : lookup.firstHigh;
+        const low = cannon ? lookup.secondLow : lookup.firstLow;
+        const control = cannon ? lookup.cannonControl : lookup.rookControl;
+        for (let key = 0; key < size; key++) {
+            const hi = high[key] === 255 ? REL_SQUARES : high[key] * step;
+            const lo = low[key] === 255 ? REL_SQUARES : low[key] * step;
+            words[cannon * size + key] = hi | (lo << 7) |
+                (lookup.mobility[key] << 14) | (control[key] << 18);
+        }
     }
     return words;
-};
-export const RANK_ROOK_LINE = packLineWords(SEARCH_RANK_LOOKUP, RANK_FIRST_HIGH, RANK_FIRST_LOW, RANK_ROOK_CONTROL);
-export const FILE_ROOK_LINE = packLineWords(SEARCH_FILE_LOOKUP, FILE_FIRST_HIGH, FILE_FIRST_LOW, FILE_ROOK_CONTROL);
-export const RANK_CANNON_LINE = packLineWords(SEARCH_RANK_LOOKUP, RANK_SECOND_HIGH, RANK_SECOND_LOW, RANK_CANNON_CONTROL);
-export const FILE_CANNON_LINE = packLineWords(SEARCH_FILE_LOOKUP, FILE_SECOND_HIGH, FILE_SECOND_LOW, FILE_CANNON_CONTROL);
+}
+
+export const RANK_LINES = packLeafLines(SEARCH_RANK_LOOKUP, 1);
+export const FILE_LINES = packLeafLines(SEARCH_FILE_LOOKUP, COLS);
+
+// 将连续的三位控制位映射到对方九宫的 sq & 31 位图。
+// 横线只需平移，竖线需隔 9 位展开。宫外的行/列对应零。
+export const LEAF_RANK_PALACE = new Int32Array(2 * ROWS);
+export const LEAF_FILE_PALACE = new Int32Array(2 * COLS * 8);
+for (let side = 0; side < 2; side++) {
+    for (let offset = 0; offset < 3; offset++) {
+        const row = (side === 0 ? 7 : 0) + offset;
+        LEAF_RANK_PALACE[side * ROWS + row] = 1 << ((row * COLS + 3) & 31);
+        for (let col = 3; col <= 5; col++) {
+            const base = (side * COLS + col) * 8;
+            for (let bits = 1; bits < 8; bits++) {
+                if (bits & (1 << offset)) LEAF_FILE_PALACE[base + bits] |= 1 << ((row * COLS + col) & 31);
+            }
+        }
+    }
+}
+
+// 短步子的每个落点共用一种格式：低 7 位为落点，接着 7 位为马腿/象眼
+// （无需检查则读 squareCodes 末尾的固定空格），第 14 位表示落点在对方九宫。
+export const LEAF_OFF = new Uint16Array(16 * REL_SQUARES + 1);
+export const LEAF_DEST = (() => {
+    const tables = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
+    const data = [];
+    for (let code = 0; code < 16; code++) {
+        const table = tables[code & 7];
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            LEAF_OFF[code * REL_SQUARES + sq] = data.length;
+            if (!table) continue;
+            const moves = table === HORSE_DEST ? table[sq] : table[code >>> 3][sq];
+            for (const m of moves) {
+                const leg = m.br === undefined ? REL_SQUARES : m.br * COLS + m.bc;
+                const to = m.r * COLS + m.c;
+                const palace = (SEARCH_ATTACK_TARGET[to] >>> (code >>> 3)) & 1;
+                data.push((palace << 14) | (leg << 7) | to);
+            }
+        }
+    }
+    LEAF_OFF[16 * REL_SQUARES] = data.length;
+    return Uint16Array.from(data);
+})();

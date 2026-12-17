@@ -6,13 +6,12 @@ import {
     DEST_OFF_STRIDE,
     ELEPHANT_DEST,
     FILE_CANNON_CONTROL,
-    FILE_CANNON_LINE,
     FILE_FIRST_HIGH,
     FILE_FIRST_LOW,
     FILE_MOBILITY,
     FILE_OCC_COUNT,
     FILE_ROOK_CONTROL,
-    FILE_ROOK_LINE,
+    FILE_LINES,
     FILE_SECOND_HIGH,
     FILE_SECOND_LOW,
     GENERAL_RANK_HIGH,
@@ -25,16 +24,18 @@ import {
     GENERAL_REL_DIRECT,
     HORSE_DEST,
     HORSE_NO_DEST,
-    LINE_NO_TARGET,
+    LEAF_DEST,
+    LEAF_FILE_PALACE,
+    LEAF_OFF,
+    LEAF_RANK_PALACE,
     ORTH_DIRS,
     RANK_CANNON_CONTROL,
-    RANK_CANNON_LINE,
     RANK_FIRST_HIGH,
     RANK_FIRST_LOW,
     RANK_MOBILITY,
     RANK_OCC_COUNT,
     RANK_ROOK_CONTROL,
-    RANK_ROOK_LINE,
+    RANK_LINES,
     RANK_SECOND_HIGH,
     RANK_SECOND_LOW,
     SEARCH_ADVISOR_DEST_DATA,
@@ -135,11 +136,20 @@ const scratchLeafPalaceAttack = new Int32Array(2);
 // 关系 mask：最多 32 子（中国象棋满盘），bit i = piecesInfo[i]
 let leafRelationScratchFresh = false;
 // 关系位图用有符号 32 位字，与 JS 位运算一致。槽 31 占符号位，遍历只判断掩码是否为零。
-const scratchLeafRelationWords = new Int32Array(64);
+// 每方查表范围为目标槽 -1..32（空格、32 个棋子槽、无目标）。
+// 表值 0..31 写攻击，32..63 写保护。空格、无目标和保护己方将都写到
+// 不参与结算的第 64 项，只有攻击会给 attackedTargetMask 贡献位。
+const LEAF_NO_SLOT = 32;
+const LEAF_SIDE_STRIDE = 34;
+const LEAF_IGNORE = 64;
+const LEAF_ATTACK_BIT = new Int32Array(LEAF_IGNORE + 1);
+for (let slot = 0; slot < 32; slot++) LEAF_ATTACK_BIT[slot] = 1 << slot;
+const scratchLeafRelations = new Int32Array(LEAF_IGNORE + 1);
+const scratchLeafRelationWords = scratchLeafRelations.subarray(0, LEAF_IGNORE);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
 const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
 // 同一块缓冲的 8 字节视图，只用来清零。
-const scratchLeafRelationPairs = new Float64Array(scratchLeafRelationWords.buffer);
+const scratchLeafRelationPairs = new Float64Array(scratchLeafRelationWords.buffer, 0, 32);
 // 检查点按搜索路径成栈：frame 0 是根局面，路径上每个剩余深度 >= LEAF_CHECKPOINT_MIN_DEPTH 的节点
 // 在父检查点之上增量派生自己的 frame。一个节点只写 frame + 1，祖先用的 frame 都不大于它，
 // 所以回溯时不需要还原任何东西。
@@ -211,8 +221,10 @@ for (let code = 1; code < 16; code++) {
 
 const createEmptySearchPieceState = () => ({
     board: null,
-    squareToSlot: new Int8Array(REL_SQUARES),
-    squareCodes: new Uint8Array(REL_SQUARES),
+    // 行首或列首 + REL_SQUARES 均落到后半段，始终读到 LEAF_NO_SLOT。
+    squareToSlot: new Int8Array(REL_SQUARES * 2),
+    relationIndex: new Uint8Array(2 * LEAF_SIDE_STRIDE),
+    squareCodes: new Uint8Array(REL_SQUARES + 1),
     rowOccupancy: new Uint16Array(ROWS),
     colOccupancy: new Uint16Array(COLS),
     redRowOccupancy: new Uint16Array(ROWS),
@@ -224,6 +236,7 @@ const createEmptySearchPieceState = () => ({
     redAliveMask: 0,
     blackAliveMask: 0,
     nullMoveMaterialMask: 0,
+    sliderMask: 0,
     generalSlotMask: 0,
     materialValues: searchMaterialTable('mid'),
     netMaterial: 0,
@@ -245,7 +258,9 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     const slotMaterial = state.slotMaterial;
     const slotToSquare = state.slotToSquare;
     const materialValues = searchMaterialTable(gameStage);
-    squareToSlot.fill(-1);
+    squareToSlot.fill(-1, 0, REL_SQUARES);
+    squareToSlot.fill(LEAF_NO_SLOT, REL_SQUARES);
+    state.relationIndex.fill(LEAF_IGNORE);
     squareCodes.fill(0);
     rowOccupancy.fill(0);
     colOccupancy.fill(0);
@@ -264,6 +279,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     let redAliveMask = 0;
     let blackAliveMask = 0;
     let nullMoveMaterialMask = 0;
+    let sliderMask = 0;
     let generalSlotMask = 0;
     for (let r = 0; r < ROWS; r++) {
         for (let c = 0; c < COLS; c++) {
@@ -274,6 +290,9 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const pieceType = code & 7;
             const slotBit = 1 << slot;
             slotCodes[slot] = code;
+            const side = code >>> 3;
+            state.relationIndex[1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot] = slot;
+            if (pieceType !== 1) state.relationIndex[1 + side * LEAF_SIDE_STRIDE + slot] = 32 + slot;
             slotToSquare[slot] = sq;
             squareToSlot[sq] = slot;
             squareCodes[sq] = code;
@@ -288,6 +307,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             slotMaterial[slot] = materialValue;
             const unguarded = pieceType === 1 ? CHECK_BONUS : materialValue;
             state.unguardedThreat[slot] = code < 8 ? -unguarded : unguarded;
+            if (pieceType === 2 || pieceType === 6) sliderMask |= slotBit;
             if (pieceType === 1) generalSlotMask |= slotBit;
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
@@ -309,6 +329,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.redAliveMask = redAliveMask;
     state.blackAliveMask = blackAliveMask;
     state.nullMoveMaterialMask = nullMoveMaterialMask;
+    state.sliderMask = sliderMask;
     state.generalSlotMask = generalSlotMask;
     state.netMaterial = netMaterial;
     state.netPosition = netPosition;
@@ -1867,6 +1888,11 @@ const appendTrueStagedMoves = (
     } else if (stage === 2) {
         appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, true, false);
     } else if (stage === 3) {
+        // 到安静着阶段才为浅层节点建立检查点，摊薄同一父局面下多次叶评估的成本。
+        // 深层节点若已刷新，dirty 已归零。这里不改变候选着法和顺序。
+        if (leafPly >= 0 && leafPly < leafDirtySlots.length && leafDirtySlots[leafPly]) {
+            advanceLeafCheckpoint(pieceState, leafFrameAtPly[leafPly] + 1);
+        }
         appendGeneratedStagedMoves(moves, start, currentPlayer, pieceState, false, true);
     }
 
@@ -2282,19 +2308,8 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     const slotToSquare = pieceState.slotToSquare;
     const rowOccupancy = pieceState.rowOccupancy;
     const colOccupancy = pieceState.colOccupancy;
-    const attackBySlot = scratchLeafAttackBySlot;
-    const guardBySlot = scratchLeafGuardBySlot;
-    const attackTarget = SEARCH_ATTACK_TARGET;
-    const generalDestOff = SEARCH_GENERAL_DEST_OFF;
-    const generalDestData = SEARCH_GENERAL_DEST_DATA;
-    const advisorDestOff = SEARCH_ADVISOR_DEST_OFF;
-    const advisorDestData = SEARCH_ADVISOR_DEST_DATA;
-    const soldierDestOff = SEARCH_SOLDIER_DEST_OFF;
-    const soldierDestData = SEARCH_SOLDIER_DEST_DATA;
-    const elephantDestOff = SEARCH_ELEPHANT_DEST_OFF;
-    const elephantDestData = SEARCH_ELEPHANT_DEST_DATA;
-    const horseDestOff = SEARCH_HORSE_DEST_OFF;
-    const horseDestData = SEARCH_HORSE_DEST_DATA;
+    const relations = scratchLeafRelations;
+    const indices = pieceState.relationIndex;
     // 每个叶子都要清一次关系缓冲。fill() 是内建函数调用，实测比这 32 次内联写入慢；
     // 写成循环或抽成函数也都比展开慢。
     const pairs = scratchLeafRelationPairs;
@@ -2313,334 +2328,74 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     let attackedTargetMask = 0;
     let palaceSources = 0;
 
+    let sliders = sourceMask & pieceState.sliderMask;
+    sourceMask ^= sliders;
+    while (sliders) {
+        const bit = sliders & -sliders;
+        sliders ^= bit;
+        const slot = 31 - Math.clz32(bit);
+        const fromSq = slotToSquare[slot];
+        const pieceCode = slotCodes[slot];
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        const r = SQ_ROW[fromSq], c = SQ_COL[fromSq];
+        const cannon = (pieceCode >>> 2) & 1;
+        const rankLine = RANK_LINES[(c + cannon * COLS) * RANK_OCC_COUNT + rowOccupancy[r]];
+        const fileLine = FILE_LINES[(r + cannon * ROWS) * FILE_OCC_COUNT + colOccupancy[c]];
+        const mobilityValue = ((rankLine >>> 14) & 15) + ((fileLine >>> 14) & 15);
+        const t0 = indices[side + squareToSlot[r * COLS + (rankLine & 127)]];
+        const t1 = indices[side + squareToSlot[r * COLS + ((rankLine >>> 7) & 127)]];
+        const t2 = indices[side + squareToSlot[c + (fileLine & 127)]];
+        const t3 = indices[side + squareToSlot[c + ((fileLine >>> 7) & 127)]];
+        relations[t0] |= bit;
+        relations[t1] |= bit;
+        relations[t2] |= bit;
+        relations[t3] |= bit;
+        attackedTargetMask |= LEAF_ATTACK_BIT[t0] | LEAF_ATTACK_BIT[t1] |
+            LEAF_ATTACK_BIT[t2] | LEAF_ATTACK_BIT[t3];
+        // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
+        const fileBits = (fileLine >>> (25 - color * 7)) & 7;
+        const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
+            LEAF_FILE_PALACE[(color * COLS + c) * 8 + fileBits];
+        const mobilityDelta = mobilityValue - baseMobility[slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+        if (snapshot) {
+            snapshot.mobility[slot] = mobilityValue;
+            snapshot.palace[slot] = palace;
+            if (palace !== 0) palaceSources |= bit;
+        }
+    }
     while (sourceMask) {
         const bit = sourceMask & -sourceMask;
         sourceMask ^= bit;
         const slot = 31 - Math.clz32(bit);
         const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
-        const pieceType = pieceCode & 7;
-        const isRed = pieceCode < 8;
-        const colorIdx = isRed ? 0 : 1;
-        const attackTargetBit = isRed ? 1 : 2;
-        let mobilityValue = 0;
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0;
-
-        switch (pieceType) {
-            case 1: {
-                const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-                const destStart = generalDestOff[destBase];
-                const destEnd = generalDestOff[destBase + 1];
-                let occupied = 0;
-                for (let i = destStart; i < destEnd; i++) {
-                    const sq = generalDestData[i];
-                    const targetCode = squareCodes[sq];
-                    if (targetCode !== 0) {
-                        occupied++;
-                        const targetSlot = squareToSlot[sq];
-                        if ((targetCode < 8) !== isRed) {
-                            attackedTargetMask |= 1 << targetSlot;
-                            attackBySlot[targetSlot] |= bit;
-                        }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                    }
-                }
-                mobilityValue = destEnd - destStart - occupied;
-                break;
-            }
-            case 5: {
-                const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-                const destStart = advisorDestOff[destBase];
-                const destEnd = advisorDestOff[destBase + 1];
-                let occupied = 0;
-                for (let i = destStart; i < destEnd; i++) {
-                    const sq = advisorDestData[i];
-                    const targetCode = squareCodes[sq];
-                    if (targetCode !== 0) {
-                        occupied++;
-                        const targetSlot = squareToSlot[sq];
-                        if ((targetCode < 8) !== isRed) {
-                            attackedTargetMask |= 1 << targetSlot;
-                            attackBySlot[targetSlot] |= bit;
-                        }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                    }
-                }
-                mobilityValue = destEnd - destStart - occupied;
-                break;
-            }
-            case 7: {
-                const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-                for (let i = soldierDestOff[destBase], n = soldierDestOff[destBase + 1]; i < n; i++) {
-                    const sq = soldierDestData[i];
-                    const targetCode = squareCodes[sq];
-                    if (targetCode === 0) {
-                        if (attackTarget[sq] & attackTargetBit) {
-                            palace |= 1 << (sq & 31);
-                        }
-                        mobilityValue += 1;
-                    } else {
-                        const targetSlot = squareToSlot[sq];
-                        if ((targetCode < 8) !== isRed) {
-                            attackedTargetMask |= 1 << targetSlot;
-                            attackBySlot[targetSlot] |= bit;
-                        }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                    }
-                }
-                break;
-            }
-            case 4: {
-                const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-                let openCount = 0;
-                let occupied = 0;
-                for (let i = elephantDestOff[destBase], n = elephantDestOff[destBase + 1]; i < n; i++) {
-                    const packed = elephantDestData[i];
-                    if (squareCodes[packed >>> 7] !== 0) continue;
-                    openCount++;
-                    const sq = packed & 127;
-                    const targetCode = squareCodes[sq];
-                    if (targetCode !== 0) {
-                        occupied++;
-                        const targetSlot = squareToSlot[sq];
-                        if ((targetCode < 8) !== isRed) {
-                            attackedTargetMask |= 1 << targetSlot;
-                            attackBySlot[targetSlot] |= bit;
-                        }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                    }
-                }
-                mobilityValue = openCount - occupied;
-                break;
-            }
-            case 3: {
-                for (let i = horseDestOff[fromSq], n = horseDestOff[fromSq + 1]; i < n; i++) {
-                    const packed = horseDestData[i];
-                    if (squareCodes[packed & 127] !== 0) continue;
-                    const d0 = (packed >>> 7) & 127;
-                    const targetCode = squareCodes[d0];
-                    if (targetCode === 0) {
-                        if (attackTarget[d0] & attackTargetBit) {
-                            palace |= 1 << (d0 & 31);
-                        }
-                        mobilityValue += 1;
-                    } else {
-                        const targetSlot = squareToSlot[d0];
-                        if ((targetCode < 8) !== isRed) {
-                            attackedTargetMask |= 1 << targetSlot;
-                            attackBySlot[targetSlot] |= bit;
-                        }
-                        else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                    }
-                    const d1 = packed >>> 14;
-                    if (d1 !== HORSE_NO_DEST) {
-                        const targetCode = squareCodes[d1];
-                        if (targetCode === 0) {
-                            if (attackTarget[d1] & attackTargetBit) {
-                                palace |= 1 << (d1 & 31);
-                            }
-                            mobilityValue += 1;
-                        } else {
-                            const targetSlot = squareToSlot[d1];
-                            if ((targetCode < 8) !== isRed) {
-                                attackedTargetMask |= 1 << targetSlot;
-                                attackBySlot[targetSlot] |= bit;
-                            }
-                            else if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
-                        }
-                    }
-                }
-                break;
-            }
-            case 2: {
-                const r = SQ_ROW[fromSq];
-                const c = SQ_COL[fromSq];
-                const rankLine = RANK_ROOK_LINE[c * RANK_OCC_COUNT + rowOccupancy[r]];
-                const fileLine = FILE_ROOK_LINE[r * FILE_OCC_COUNT + colOccupancy[c]];
-                mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
-                const t0 = rankLine & 15;
-                if (t0 !== LINE_NO_TARGET) {
-                    const _tsq = r * 9 + t0;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t1 = (rankLine >>> 4) & 15;
-                if (t1 !== LINE_NO_TARGET) {
-                    const _tsq = r * 9 + t1;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t2 = fileLine & 15;
-                if (t2 !== LINE_NO_TARGET) {
-                    const _tsq = t2 * 9 + c;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t3 = (fileLine >>> 4) & 15;
-                if (t3 !== LINE_NO_TARGET) {
-                    const _tsq = t3 * 9 + c;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                if (isRed ? r >= 7 : r <= 2) {
-                    const rankControl = rankLine >>> 12;
-                    if (rankControl & 0x38) {
-                        if (rankControl & 8) {
-                            const sq = r * 9 + 3;
-                            palace |= 1 << (sq & 31);
-                        }
-                        if (rankControl & 16) {
-                            const sq = r * 9 + 4;
-                            palace |= 1 << (sq & 31);
-                        }
-                        if (rankControl & 32) {
-                            const sq = r * 9 + 5;
-                            palace |= 1 << (sq & 31);
-                        }
-                    }
-                }
-                if (c >= 3 && c <= 5) {
-                    const fileControl = fileLine >>> 12;
-                    const fileMask = isRed ? 0x380 : 0x7;
-                    if (fileControl & fileMask) {
-                        const firstRow = isRed ? 7 : 0;
-                        let sq = firstRow * 9 + c;
-                        if (fileControl & (1 << firstRow)) {
-                            palace |= 1 << (sq & 31);
-                        }
-                        sq += 9;
-                        if (fileControl & (1 << (firstRow + 1))) {
-                            palace |= 1 << (sq & 31);
-                        }
-                        sq += 9;
-                        if (fileControl & (1 << (firstRow + 2))) {
-                            palace |= 1 << (sq & 31);
-                        }
-                    }
-                }
-                break;
-            }
-            case 6: {
-                const r = SQ_ROW[fromSq];
-                const c = SQ_COL[fromSq];
-                const rankLine = RANK_CANNON_LINE[c * RANK_OCC_COUNT + rowOccupancy[r]];
-                const fileLine = FILE_CANNON_LINE[r * FILE_OCC_COUNT + colOccupancy[c]];
-                mobilityValue = ((rankLine >>> 8) & 15) + ((fileLine >>> 8) & 15);
-                const t0 = rankLine & 15;
-                if (t0 !== LINE_NO_TARGET) {
-                    const _tsq = r * 9 + t0;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t1 = (rankLine >>> 4) & 15;
-                if (t1 !== LINE_NO_TARGET) {
-                    const _tsq = r * 9 + t1;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t2 = fileLine & 15;
-                if (t2 !== LINE_NO_TARGET) {
-                    const _tsq = t2 * 9 + c;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                const t3 = (fileLine >>> 4) & 15;
-                if (t3 !== LINE_NO_TARGET) {
-                    const _tsq = t3 * 9 + c;
-                    const _tc = squareCodes[_tsq];
-                    const _ts = squareToSlot[_tsq];
-                    if ((_tc < 8) !== isRed) {
-                        attackBySlot[_ts] |= bit;
-                        attackedTargetMask |= 1 << _ts;
-                    } else if ((_tc & 7) !== 1) {
-                        guardBySlot[_ts] |= bit;
-                    }
-                }
-                if (isRed ? r >= 7 : r <= 2) {
-                    const rankControl = rankLine >>> 12;
-                    if (rankControl & 0x38) {
-                        if (rankControl & 8) {
-                            const sq = r * 9 + 3;
-                            palace |= 1 << (sq & 31);
-                        }
-                        if (rankControl & 16) {
-                            const sq = r * 9 + 4;
-                            palace |= 1 << (sq & 31);
-                        }
-                        if (rankControl & 32) {
-                            const sq = r * 9 + 5;
-                            palace |= 1 << (sq & 31);
-                        }
-                    }
-                }
-                if (c >= 3 && c <= 5) {
-                    const fileControl = fileLine >>> 12;
-                    const fileMask = isRed ? 0x380 : 0x7;
-                    if (fileControl & fileMask) {
-                        const firstRow = isRed ? 7 : 0;
-                        let sq = firstRow * 9 + c;
-                        if (fileControl & (1 << firstRow)) {
-                            palace |= 1 << (sq & 31);
-                        }
-                        sq += 9;
-                        if (fileControl & (1 << (firstRow + 1))) {
-                            palace |= 1 << (sq & 31);
-                        }
-                        sq += 9;
-                        if (fileControl & (1 << (firstRow + 2))) {
-                            palace |= 1 << (sq & 31);
-                        }
-                    }
-                }
-                break;
-            }
-            default:
-                break;
+        let mobilityValue = 0;
+        const key = pieceCode * REL_SQUARES + fromSq;
+        for (let i = LEAF_OFF[key], n = LEAF_OFF[key + 1]; i < n; i++) {
+            const packed = LEAF_DEST[i];
+            const sq = packed & 127;
+            if (squareCodes[(packed >>> 7) & 127]) continue;
+            const target = squareToSlot[sq];
+            const empty = target >>> 31; // 仅空格为 -1
+            mobilityValue += empty;
+            palace |= (empty & (packed >>> 14)) << (sq & 31);
+            const index = indices[side + target];
+            relations[index] |= bit;
+            attackedTargetMask |= LEAF_ATTACK_BIT[index];
         }
         const mobilityDelta = mobilityValue - baseMobility[slot];
-        if (isRed) {
+        if (color === 0) {
             redMobility += mobilityDelta;
             redPalace |= palace;
         } else {
