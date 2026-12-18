@@ -1,31 +1,5 @@
 import { COLS, ROWS, REL_SQUARES, SQ_COL, SQ_ROW } from './board.js';
-import { ADVISOR_DEST, ELEPHANT_DEST, GENERAL_DEST, HORSE_DEST, SOLDIER_DEST } from './search-lookup.js';
-
-// 短步子的依赖只取决于棋子码和起点。共用一条马腿的两个落点只登记一次马腿。
-function buildShortWatchTable() {
-    const destinations = [null, GENERAL_DEST, null, HORSE_DEST, ELEPHANT_DEST, ADVISOR_DEST, null, SOLDIER_DEST];
-    const offsets = new Uint16Array(16 * REL_SQUARES + 1);
-    const squares = [];
-    for (let code = 0; code < 16; code++) {
-        const type = code & 7;
-        const table = destinations[type];
-        for (let sq = 0; sq < REL_SQUARES; sq++) {
-            offsets[code * REL_SQUARES + sq] = squares.length;
-            if (!table) continue;
-            const moves = type === 3 ? table[sq] : table[code < 8 ? 0 : 1][sq];
-            const watched = new Set();
-            for (const dest of moves) {
-                watched.add(dest.r * COLS + dest.c);
-                if (type === 3 || type === 4) watched.add(dest.br * COLS + dest.bc);
-            }
-            for (const target of watched) squares.push(target);
-        }
-    }
-    offsets[16 * REL_SQUARES] = squares.length;
-    return { offsets, squares: Uint8Array.from(squares) };
-}
-
-const shortWatches = buildShortWatchTable();
+import { LEAF_DEST, LEAF_OFF } from './search-lookup.js';
 
 export const createLeafCheckpoint = () => {
     const slots = 32;
@@ -51,18 +25,22 @@ export const createLeafCheckpoint = () => {
     };
 };
 
-function watchRay(watches, squareCodes, bit, square, step, distance, blockers) {
+function watchRay(watches, squareCodes, bit, square, step, distance, blockers, palaceDistance) {
     for (let i = 0; i < distance; i++) {
         square += step;
         watches[square] |= bit;
-        if (squareCodes[square] && --blockers === 0) break;
+        if (squareCodes[square] && --blockers === 0) {
+            // 炮在第二个阻挡之后只关心对方九宫的空格，最多看至第三个阻挡。
+            if (i + 1 >= palaceDistance) break;
+            distance = palaceDistance;
+            blockers = 1;
+            palaceDistance = 0;
+        }
     }
 }
 
-// watches[sq] lists every checkpoint piece whose contribution could change
-// if sq changes occupant, including a capture that leaves the square occupied.
-// Adds the entries of every slot in sources for the current board; the caller
-// provides a table that holds no entries for those slots yet.
+// watches[sq] 记录该格从空到占用或从占用到空时可能受影响的子。
+// 调用方先清除 sources 的旧依赖，吃子落点另按检查点的原始攻守关系处理。
 export function addLeafWatches(frame, state, sources) {
     const watches = frame.watches;
     const squareCodes = state.squareCodes;
@@ -76,19 +54,26 @@ export function addLeafWatches(frame, state, sources) {
         watches[sq] |= bit;
         if (type === 2 || type === 6) {
             const row = SQ_ROW[sq], col = SQ_COL[sq];
-            // Only lines through the enemy palace need a cannon's third blocker.
-            const palaceRank = code < 8 ? row >= 7 : row <= 2;
-            const palaceFile = col >= 3 && col <= 5;
-            const rankBlockers = type === 2 ? 1 : (palaceRank ? 3 : 2);
-            const fileBlockers = type === 2 ? 1 : (palaceFile ? 3 : 2);
-            watchRay(watches, squareCodes, bit, sq, -COLS, row, fileBlockers);
-            watchRay(watches, squareCodes, bit, sq, COLS, ROWS - 1 - row, fileBlockers);
-            watchRay(watches, squareCodes, bit, sq, -1, col, rankBlockers);
-            watchRay(watches, squareCodes, bit, sq, 1, COLS - 1 - col, rankBlockers);
+            const blockers = type === 2 ? 1 : 2;
+            const palaceRank = type === 6 && (code < 8 ? row >= 7 : row <= 2);
+            const palaceFile = type === 6 && col >= 3 && col <= 5;
+            watchRay(watches, squareCodes, bit, sq, -COLS, row, blockers,
+                palaceFile ? row - (code < 8 ? 7 : 0) : 0);
+            watchRay(watches, squareCodes, bit, sq, COLS, ROWS - 1 - row, blockers,
+                palaceFile ? (code < 8 ? 9 : 2) - row : 0);
+            watchRay(watches, squareCodes, bit, sq, -1, col, blockers, palaceRank ? col - 3 : 0);
+            watchRay(watches, squareCodes, bit, sq, 1, COLS - 1 - col, blockers, palaceRank ? 5 - col : 0);
         } else {
             const key = code * REL_SQUARES + sq;
-            for (let i = shortWatches.offsets[key], end = shortWatches.offsets[key + 1]; i < end; i++) {
-                watches[shortWatches.squares[i]] |= bit;
+            for (let i = LEAF_OFF[key], end = LEAF_OFF[key + 1]; i < end; i++) {
+                const packed = LEAF_DEST[i];
+                const leg = (packed >>> 7) & 127;
+                if (leg !== REL_SQUARES) {
+                    watches[leg] |= bit;
+                    // 被挡时先忽略落点，腾空马腿或象眼本身就会触发重算。
+                    if (squareCodes[leg]) continue;
+                }
+                watches[packed & 127] |= bit;
             }
         }
     }
