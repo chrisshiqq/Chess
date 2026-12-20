@@ -3,12 +3,16 @@ import { LEAF_DEST, LEAF_OFF } from './search-lookup.js';
 
 export const createLeafCheckpoint = () => {
     const slots = 32;
+    // 与搜索临时区同布局：前 32 项为攻击，后 32 项为保护。
+    const relations = new Int32Array(2 * slots);
     // 父子检查点整块复制，按槽读写仍使用各自的元素宽度。
     const contributionBytes = new Uint8Array(slots * (Int32Array.BYTES_PER_ELEMENT + 1));
     const palace = new Int32Array(contributionBytes.buffer, 0, slots);
     return {
         watches: new Int32Array(ROWS * COLS),
-        sourcesByTarget: new Int32Array(slots),
+        relations,
+        attacks: relations.subarray(0, slots),
+        guards: relations.subarray(slots),
         contributionBytes,
         palace,
         mobility: contributionBytes.subarray(palace.byteLength),
