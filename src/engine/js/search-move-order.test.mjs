@@ -26,6 +26,24 @@ test('capture and quiet probes restore the parent position for both colors', () 
     });
 });
 
+test('capturing a checking horse must not uncover a rook attack on the general', () => {
+    const engine = createSearchEngine();
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[0][4] = 1;
+    board[1][4] = 2;
+    board[1][2] = 11;
+    board[9][3] = 9;
+    const capture = (13 << 7) | 11;
+    const search = () => engine.analysis({
+        board, turn: 'red', depth: 4, openingBookEnabled: false, metrics: true, ttReuseScope: null
+    }).allMovesWithScores.map(entry => entry.move);
+    assert.ok(search().includes(capture));
+    board[5][4] = 10;
+    assert.ok(!search().includes(capture));
+    // Reference count includes recaptures and check evasions below the root.
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 137);
+});
+
 test('staged move ordering preserves the opening search tree at depth six', () => {
     const engine = createSearchEngine();
     const result = engine.play({
