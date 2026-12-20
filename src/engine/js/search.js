@@ -226,6 +226,10 @@ const createEmptySearchPieceState = () => ({
     slotMaterial: new Int16Array(32),
     signedMaterial: new Int16Array(32),
     unguardedThreat: new Int16Array(32),
+    rankBase: new Uint16Array(32),
+    fileBase: new Uint16Array(32),
+    leafBase: new Uint16Array(32),
+    singleThreat: new Int16Array(32 * 32),
     slotToSquare: new Uint8Array(32),
     // 槽号和颜色固定，吃子、撤销只翻转 alive 中的一位。
     redSlots: 0,
@@ -283,6 +287,9 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const slotBit = 1 << slot;
             alive |= slotBit;
             slotCodes[slot] = code;
+            state.rankBase[slot] = pieceType === 6 ? COLS * RANK_OCC_COUNT : 0;
+            state.fileBase[slot] = pieceType === 6 ? ROWS * FILE_OCC_COUNT : 0;
+            state.leafBase[slot] = code * REL_SQUARES;
             const side = code >>> 3;
             // 目标槽固定，关系下标和攻击位可并行查表，避免先查下标再取位。
             const enemyIndex = 1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot;
@@ -332,6 +339,19 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.evalVerificationHash = evalVerificationHash;
     state.slotCount = slotCount;
     return state;
+};
+
+// 槽位的兵种在搜索中固定。仅在根局面预计算，点棋与合法性探测无需填表。
+const prepareLeafThreats = (state) => {
+    const { slotCount, slotCodes, slotMaterial } = state;
+    // 单攻且有守时，交换收益只由目标和攻击者的固定子力决定。
+    for (let target = 0; target < slotCount; target++) {
+        const sign = slotCodes[target] < 8 ? -1 : 1;
+        for (let attacker = 0; attacker < slotCount; attacker++) {
+            const gain = slotMaterial[target] - slotMaterial[attacker];
+            state.singleThreat[(target << 5) | attacker] = gain > 0 ? sign * (gain >> 1) : 0;
+        }
+    }
 };
 
 const retainedSearchPieceState = createEmptySearchPieceState();
@@ -1941,9 +1961,8 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const color = pieceCode >>> 3;
         const side = 1 + color * LEAF_SIDE_STRIDE;
         const r = SQ_ROW[fromSq], c = SQ_COL[fromSq];
-        const cannon = (pieceCode >>> 2) & 1;
-        const rankLine = RANK_LINES[(c + cannon * COLS) * RANK_OCC_COUNT + rowOccupancy[r]];
-        const fileLine = FILE_LINES[(r + cannon * ROWS) * FILE_OCC_COUNT + colOccupancy[c]];
+        const rankLine = RANK_LINES[pieceState.rankBase[slot] + c * RANK_OCC_COUNT + rowOccupancy[r]];
+        const fileLine = FILE_LINES[pieceState.fileBase[slot] + r * FILE_OCC_COUNT + colOccupancy[c]];
         const mobilityValue = ((rankLine >>> 14) & 15) + ((fileLine >>> 14) & 15);
         const t0 = side + squareToSlot[r * COLS + (rankLine & 127)];
         const t1 = side + squareToSlot[r * COLS + ((rankLine >>> 7) & 127)];
@@ -1982,7 +2001,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0;
         let mobilityValue = 0;
-        const key = pieceCode * REL_SQUARES + fromSq;
+        const key = pieceState.leafBase[slot] + fromSq;
         for (let i = LEAF_OFF[key], n = LEAF_OFF[key + 1]; i < n; i++) {
             const packed = LEAF_DEST[i];
             const sq = packed & 127;
@@ -2881,20 +2900,33 @@ const calculateSlotExchangeScore = (targetValue, attackers, guards, slotMaterial
     while (attackers !== 0 && guards !== 0) {
         const attackerValue = takeLowestSlotMaterial(attackers, slotMaterial);
         attackers ^= scratchSeeTakenBit;
-        const guardValue = takeLowestSlotMaterial(guards, slotMaterial);
-        guards ^= scratchSeeTakenBit;
         score -= attackerValue;
-        if (attackers !== 0) score += guardValue;
+        if (!attackers) break;
+        score += takeLowestSlotMaterial(guards, slotMaterial);
+        guards ^= scratchSeeTakenBit;
     }
     return score;
 };
+
+// 每方在格 0 前留一项 0，对应将帅已被吃掉的 -1。
+const ESCAPE_STRIDE = REL_SQUARES + 1;
+const GENERAL_ESCAPE_MASK = new Int32Array(2 * ESCAPE_STRIDE);
+for (let side = 0; side < 2; side++) {
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const base = side * DEST_OFF_STRIDE + sq;
+        let mask = 0;
+        for (let i = SEARCH_GENERAL_DEST_OFF[base]; i < SEARCH_GENERAL_DEST_OFF[base + 1]; i++) {
+            mask |= 1 << (SEARCH_GENERAL_DEST_DATA[i] & 31);
+        }
+        GENERAL_ESCAPE_MASK[side * ESCAPE_STRIDE + sq + 1] = mask;
+    }
+}
 
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 activeSearchPieceState 已绑定 board）
 const evaluateLeaf = (pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
     const slotMaterial = pieceState.slotMaterial;
     const unguardedThreat = pieceState.unguardedThreat;
-    const squareCodes = pieceState.squareCodes;
     const aliveMask = pieceState.alive;
 
     calculateIncrementalLeafRelations(pieceState, aliveMask);
@@ -2916,10 +2948,11 @@ const evaluateLeaf = (pieceState) => {
             continue;
         }
         const attackers = attackBySlot[target];
-        const targetValue = slotMaterial[target];
-        const exchangeScore = (attackers & (attackers - 1)) === 0
-            ? targetValue - slotMaterial[31 - Math.clz32(attackers)]
-            : calculateSlotExchangeScore(targetValue, attackers, guards, slotMaterial);
+        if ((attackers & (attackers - 1)) === 0) {
+            netThreat += pieceState.singleThreat[(target << 5) | (31 - Math.clz32(attackers))];
+            continue;
+        }
+        const exchangeScore = calculateSlotExchangeScore(slotMaterial[target], attackers, guards, slotMaterial);
         if (exchangeScore > 0) {
             const threat = exchangeScore >> 1;
             netThreat += unguardedThreat[target] < 0 ? -threat : threat;
@@ -2927,52 +2960,34 @@ const evaluateLeaf = (pieceState) => {
     }
     if (searchProfile) perfStats.leafTacticalMs += performance.now() - threatStart;
 
-    let redSafety = 0;
-    let blackSafety = 0;
-    const redGeneralSq = pieceState.redGeneralSq;
-    // Search can inspect a terminal child immediately after a general capture.
-    // Keep the guards here; unlike ordinary playable-state checks, these values
-    // are intentionally allowed to be -1 by makeSearchMove.
-    if (redGeneralSq >= 0) {
-        const destStart = SEARCH_GENERAL_DEST_OFF[redGeneralSq];
-        const destEnd = SEARCH_GENERAL_DEST_OFF[redGeneralSq + 1];
-        // 红九宫：黑方九宫攻击位图；开局常为 0，可跳过空落点
-        if (blackPalaceAttack !== 0) {
-            for (let i = destStart; i < destEnd; i++) {
-                const sq = SEARCH_GENERAL_DEST_DATA[i];
-                if (squareCodes[sq] === 0 && (blackPalaceAttack & (1 << (sq & 31))) !== 0) {
-                    redSafety -= 50;
-                }
-            }
+    // 九宫控制位图只记录空格。将帅可走方向固定，取交集后每个置位扣 50 分。
+    let netSafety = 0;
+    if (blackPalaceAttack) {
+        let bits = blackPalaceAttack & GENERAL_ESCAPE_MASK[pieceState.redGeneralSq + 1];
+        while (bits) {
+            bits &= bits - 1;
+            netSafety -= 50;
         }
     }
-    const blackGeneralSq = pieceState.blackGeneralSq;
-    if (blackGeneralSq >= 0) {
-        const blackDestBase = DEST_OFF_STRIDE + blackGeneralSq;
-        const destStart = SEARCH_GENERAL_DEST_OFF[blackDestBase];
-        const destEnd = SEARCH_GENERAL_DEST_OFF[blackDestBase + 1];
-        // 黑九宫：红方九宫攻击位图
-        if (redPalaceAttack !== 0) {
-            for (let i = destStart; i < destEnd; i++) {
-                const sq = SEARCH_GENERAL_DEST_DATA[i];
-                if (squareCodes[sq] === 0 && (redPalaceAttack & (1 << (sq & 31))) !== 0) {
-                    blackSafety -= 50;
-                }
-            }
+    if (redPalaceAttack) {
+        let bits = redPalaceAttack & GENERAL_ESCAPE_MASK[ESCAPE_STRIDE + pieceState.blackGeneralSq + 1];
+        while (bits) {
+            bits &= bits - 1;
+            netSafety += 50;
         }
     }
 
     let netTotal;
     if (leafUnityWeights) {
         netTotal = pieceState.netMaterial + pieceState.netPosition +
-            netThreat + (redSafety - blackSafety) +
+            netThreat + netSafety +
             (scratchLeafTotals[2] - scratchLeafTotals[5]);
     } else {
         netTotal =
             pieceState.netMaterial * leafWMaterial +
             pieceState.netPosition * leafWPosition +
             netThreat * leafWThreat +
-            (redSafety - blackSafety) * leafWSafety +
+            netSafety * leafWSafety +
             (scratchLeafTotals[2] - scratchLeafTotals[5]) * leafWMobility;
     }
 
@@ -3813,6 +3828,7 @@ const searchBestMove = (
   // 根节点：迭代加深 + PVS；TT/killer/history 跨深度保留（仅开局清空一次）
   resetPerfStats();
   snapshotLeafWeights();
+  prepareLeafThreats(rootPieceState);
   const maxDepth = Math.max(1, depth | 0);
   transpositionTable.resize(TT_DEFAULT_SIZE);
   const startTime = Date.now();
