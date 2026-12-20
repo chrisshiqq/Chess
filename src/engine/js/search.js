@@ -832,76 +832,78 @@ for (let king = 0; king < REL_SQUARES; king++) {
     }
 }
 
-const collectPinnedGuardSlots = (state, interest = 0xffffffff) => {
+// 只检查一个存活的非将帅守子。若被牵制，记录它仍能保护的方向或格子。
+const isPinnedGuard = (state, slot) => {
     const squareCodes = state.squareCodes;
-    const red = state.redSlots;
-    const redKing = state.redGeneralSq;
-    const blackKing = state.blackGeneralSq;
+    const ownRed = (state.redSlots & (1 << slot)) !== 0;
+    const king = ownRed ? state.redGeneralSq : state.blackGeneralSq;
+    if (king < 0) return false;
+    const sq = state.slotToSquare[slot];
+    const geometry = PIN_GUARD_GEOMETRY[king * REL_SQUARES + sq];
+    if (!geometry) return false;
+    const enemyGeneral = ownRed ? 9 : 1;
+    const enemyCannon = enemyGeneral + 5;
+    const dir = geometry & 7;
+    let onlySq = -1, rank = -1, file = -1;
+    if (dir === PIN_HORSE) {
+        const firstHorse = (geometry >>> 3) & 127;
+        const secondHorse = geometry >>> 10;
+        const horseCode = enemyGeneral + 2;
+        if (squareCodes[firstHorse] === horseCode) {
+            onlySq = secondHorse !== firstHorse && squareCodes[secondHorse] === horseCode ? -2 : firstHorse;
+        } else if (squareCodes[secondHorse] === horseCode) {
+            onlySq = secondHorse;
+        } else return false;
+    } else {
+        const r = SQ_ROW[sq], c = SQ_COL[sq];
+        const isRank = dir <= PIN_RANK_LOW;
+        const occ = isRank ? state.rowOccupancy[r] : state.colOccupancy[c];
+        const between = occ & (geometry >>> 3);
+        if ((between & (between - 1)) !== 0) return false;
+        let first, second;
+        if (isRank) {
+            const key = c * RANK_OCC_COUNT + occ;
+            first = dir === PIN_RANK_HIGH ? RANK_FIRST_HIGH[key] : RANK_FIRST_LOW[key];
+            if (first === 255) return false;
+            second = dir === PIN_RANK_HIGH ? RANK_SECOND_HIGH[key] : RANK_SECOND_LOW[key];
+            first = r * COLS + first;
+            if (second !== 255) second += r * COLS;
+        } else {
+            const key = r * FILE_OCC_COUNT + occ;
+            first = dir === PIN_FILE_HIGH ? FILE_FIRST_HIGH[key] : FILE_FIRST_LOW[key];
+            if (first === 255) return false;
+            second = dir === PIN_FILE_HIGH ? FILE_SECOND_HIGH[key] : FILE_SECOND_LOW[key];
+            first = first * COLS + c;
+            if (second !== 255) second = second * COLS + c;
+        }
+        // 将与保护子之间已有一子时，外侧第一子必须是敌炮。中间为空时还可能被车或将钉住。
+        if (between) {
+            if (squareCodes[first] !== enemyCannon) return false;
+            onlySq = first;
+        } else {
+            const firstCode = squareCodes[first];
+            if (firstCode === enemyGeneral || firstCode === enemyGeneral + 1) {
+                if (isRank) rank = r;
+                else file = c;
+            }
+            if (second !== 255 && squareCodes[second] === enemyCannon) onlySq = second;
+            else if (rank < 0 && file < 0) return false;
+        }
+    }
+    scratchPinRank[slot] = rank;
+    scratchPinFile[slot] = file;
+    scratchPinOnlySq[slot] = onlySq;
+    return true;
+};
+
+const collectPinnedGuardSlots = (state, interest = 0xffffffff) => {
     let guards = interest & state.alive & ~state.generalSlotMask;
     let pins = 0;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
         const bit = 1 << slot;
         guards ^= bit;
-        const ownRed = (red & bit) !== 0;
-        const king = ownRed ? redKing : blackKing;
-        if (king < 0) continue;
-        const sq = state.slotToSquare[slot];
-        const geometry = PIN_GUARD_GEOMETRY[king * REL_SQUARES + sq];
-        if (!geometry) continue;
-        const enemyGeneral = ownRed ? 9 : 1;
-        const enemyCannon = enemyGeneral + 5;
-        const dir = geometry & 7;
-        let onlySq = -1, rank = -1, file = -1;
-        if (dir === PIN_HORSE) {
-            const firstHorse = (geometry >>> 3) & 127;
-            const secondHorse = geometry >>> 10;
-            const horseCode = enemyGeneral + 2;
-            if (squareCodes[firstHorse] === horseCode) {
-                onlySq = secondHorse !== firstHorse && squareCodes[secondHorse] === horseCode ? -2 : firstHorse;
-            } else if (squareCodes[secondHorse] === horseCode) {
-                onlySq = secondHorse;
-            } else continue;
-        } else {
-            const r = SQ_ROW[sq], c = SQ_COL[sq];
-            const isRank = dir <= PIN_RANK_LOW;
-            const occ = isRank ? state.rowOccupancy[r] : state.colOccupancy[c];
-            const between = occ & (geometry >>> 3);
-            if ((between & (between - 1)) !== 0) continue;
-            let first, second;
-            if (isRank) {
-                const key = c * RANK_OCC_COUNT + occ;
-                first = dir === PIN_RANK_HIGH ? RANK_FIRST_HIGH[key] : RANK_FIRST_LOW[key];
-                if (first === 255) continue;
-                second = dir === PIN_RANK_HIGH ? RANK_SECOND_HIGH[key] : RANK_SECOND_LOW[key];
-                first = r * COLS + first;
-                if (second !== 255) second += r * COLS;
-            } else {
-                const key = r * FILE_OCC_COUNT + occ;
-                first = dir === PIN_FILE_HIGH ? FILE_FIRST_HIGH[key] : FILE_FIRST_LOW[key];
-                if (first === 255) continue;
-                second = dir === PIN_FILE_HIGH ? FILE_SECOND_HIGH[key] : FILE_SECOND_LOW[key];
-                first = first * COLS + c;
-                if (second !== 255) second = second * COLS + c;
-            }
-            // 将与保护子之间已有一子时，外侧第一子必须是敌炮。中间为空时还可能被车或将钉住。
-            if (between) {
-                if (squareCodes[first] !== enemyCannon) continue;
-                onlySq = first;
-            } else {
-                const firstCode = squareCodes[first];
-                if (firstCode === enemyGeneral || firstCode === enemyGeneral + 1) {
-                    if (isRank) rank = r;
-                    else file = c;
-                }
-                if (second !== 255 && squareCodes[second] === enemyCannon) onlySq = second;
-                else if (rank < 0 && file < 0) continue;
-            }
-        }
-        pins |= bit;
-        scratchPinRank[slot] = rank;
-        scratchPinFile[slot] = file;
-        scratchPinOnlySq[slot] = onlySq;
+        if (isPinnedGuard(state, slot)) pins |= bit;
     }
     return pins >>> 0;
 };
@@ -2112,6 +2114,17 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     leafRelationScratchFresh = false;
 };
 
+// 单攻时只需确认有没有有效守子。与 collectPinnedGuardSlots 一致，将帅不参与牵制过滤。
+const hasLegalLeafGuard = (state, target, guards) => {
+    if (guards & state.generalSlotMask) return true;
+    while (guards) {
+        const slot = 31 - Math.clz32(guards);
+        if (!isPinnedGuard(state, slot) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
+        guards ^= 1 << slot;
+    }
+    return false;
+};
+
 const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     if (leafPly >= leafDirtySlots.length) return calculatePackedSearchLeafRelations(pieceState, aliveMask);
     const relationStart = searchProfile ? performance.now() : 0;
@@ -2151,6 +2164,13 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
         const guards = scratchLeafGuardBySlot[slot] | (frame.guards[slot] & keep);
         if (!guards) {
             knownThreat += unguardedThreat[slot];
+            continue;
+        }
+        // 单攻的交换分与守子价值无关。多攻才需要收齐守子并比较出子顺序。
+        if ((attacks & (attacks - 1)) === 0) {
+            knownThreat += hasLegalLeafGuard(pieceState, slot, guards)
+                ? pieceState.singleThreat[(slot << 5) | (31 - Math.clz32(attacks))]
+                : unguardedThreat[slot];
             continue;
         }
         scratchLeafGuardBySlot[slot] = guards;
@@ -2937,7 +2957,7 @@ const evaluateLeaf = (pieceState) => {
     const blackPalaceAttack = leafPalaceAttack[1];
     const redPalaceAttack = leafPalaceAttack[0];
     // 攻击方一定是目标的对方，净威胁按目标颜色记号即可，不必再去读攻击方的棋子码。
-    // 无守目标已在合并攻击关系时计分。这里只看曾有守子的目标，其中一部分可能因钉子而失去保护。
+    // 增量路径已经结算无守与单攻目标。全量回退路径也会把单攻目标留到这里。
     let netThreat = scratchLeafKnownThreat;
     const threatStart = searchProfile ? performance.now() : 0;
     for (let i = 0; i < scratchLeafGuardedCount; i++) {
