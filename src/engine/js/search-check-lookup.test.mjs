@@ -1,10 +1,45 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { COLS, REL_SQUARES } from './board.js';
+import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
 import {
+    GENERAL_FILE_HIGH, GENERAL_FILE_LOW, GENERAL_RANK_HIGH, GENERAL_RANK_LOW, GENERAL_REL_LINE,
     GENERAL_REL_DIRECT, GENERAL_REL_HORSE_LEG, HORSE_LEG_INDEX_SHIFT, HORSE_DEST,
-    SEARCH_GENERAL_REL, SEARCH_HORSE_LEG_BY_SOURCE, SEARCH_HORSES_BY_LEG
+    SEARCH_GENERAL_REL, SEARCH_HORSE_LEG_BY_SOURCE, SEARCH_HORSES_BY_LEG, rayBlockers
 } from './search-lookup.js';
+
+test('ray lookup matches a direct scan for every origin, occupancy and direction mask', () => {
+    const occupancy = new Uint16Array(ROWS + COLS);
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const r = SQ_ROW[sq], c = SQ_COL[sq];
+        for (const [dir, index, origin, length, step] of [
+            [GENERAL_RANK_HIGH, r, c, COLS, 1],
+            [GENERAL_RANK_LOW, r, c, COLS, -1],
+            [GENERAL_FILE_HIGH, ROWS + c, r, ROWS, 1],
+            [GENERAL_FILE_LOW, ROWS + c, r, ROWS, -1]
+        ]) {
+            const stride = index < ROWS ? 1 : COLS;
+            const base = sq - origin * stride;
+            for (let bits = 0; bits < 1 << length; bits++) {
+                occupancy[index] = bits;
+                let first = REL_SQUARES, second = REL_SQUARES;
+                for (let pos = origin + step; pos >= 0 && pos < length; pos += step) {
+                    if (!(bits & (1 << pos))) continue;
+                    if (first === REL_SQUARES) first = pos * stride;
+                    else {
+                        second = pos * stride;
+                        break;
+                    }
+                }
+                // The caller removes the lowest direction bit after each lookup.
+                for (let lines = dir; lines <= GENERAL_REL_LINE; lines += 2 * dir) {
+                    const pair = rayBlockers(occupancy, sq, lines);
+                    assert.equal(pair & 255, base + first);
+                    assert.equal(pair >>> 8, base + second);
+                }
+            }
+        }
+    }
+});
 
 test('reverse horse-check tables agree with forward moves at every board square', () => {
     for (let king = 0; king < REL_SQUARES; king++) {

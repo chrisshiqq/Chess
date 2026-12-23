@@ -53,7 +53,8 @@ import {
     SEARCH_HORSE_DEST_DATA,
     SEARCH_HORSE_DEST_OFF,
     SEARCH_SOLDIER_DEST_DATA,
-    SEARCH_SOLDIER_DEST_OFF
+    SEARCH_SOLDIER_DEST_OFF,
+    rayBlockers
 } from './search-lookup.js';
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
 import {
@@ -213,15 +214,18 @@ for (let code = 1; code < 16; code++) {
     }
 }
 
-const createEmptySearchPieceState = () => ({
+const createEmptySearchPieceState = (occupancy = new Uint16Array(ROWS + COLS)) => ({
     board: null,
     // 行首或列首 + REL_SQUARES 均落到后半段，始终读到 LEAF_NO_SLOT。
     squareToSlot: new Int8Array(REL_SQUARES * 2),
     relationIndex: new Uint8Array(2 * LEAF_SIDE_STRIDE),
     attackBits: new Int32Array(2 * LEAF_SIDE_STRIDE),
-    squareCodes: new Uint8Array(REL_SQUARES + 1),
-    rowOccupancy: new Uint16Array(ROWS),
-    colOccupancy: new Uint16Array(COLS),
+    // 将线没有阻挡时，行首或列首加 REL_SQUARES 指向固定为空的后半段。
+    squareCodes: new Uint8Array(REL_SQUARES * 2),
+    // 行、列共用一段占位表，将线可直接按预计算下标读取。
+    occupancy,
+    rowOccupancy: occupancy.subarray(0, ROWS),
+    colOccupancy: occupancy.subarray(ROWS),
     slotCodes: new Uint8Array(32),
     slotMaterial: new Int16Array(32),
     signedMaterial: new Int16Array(32),
@@ -260,8 +264,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.relationIndex.fill(LEAF_IGNORE);
     state.attackBits.fill(0);
     squareCodes.fill(0);
-    rowOccupancy.fill(0);
-    colOccupancy.fill(0);
+    state.occupancy.fill(0);
     slotCodes.fill(0);
     slotMaterial.fill(0);
     slotToSquare.fill(0);
@@ -457,66 +460,15 @@ const unmakeSearchMove = (
 
 // 起点和落点可以同时改变炮架。同一方向合并后，只查走子后的第一、第二个阻挡。
 const touchedLineChecksKing = (state, attackerIsRed, generalSq, lines) => {
-    const squareCodes = state.squareCodes;
+    const codes = state.squareCodes;
     const enemyGeneral = attackerIsRed ? 1 : 9;
-    const enemyRook = enemyGeneral + 1, enemyCannon = enemyGeneral + 5;
-    const gr = SQ_ROW[generalSq];
-    const gc = SQ_COL[generalSq];
-    if (lines & (GENERAL_RANK_HIGH | GENERAL_RANK_LOW)) {
-        const rankKey = gc * RANK_OCC_COUNT + state.rowOccupancy[gr];
-        if (lines & GENERAL_RANK_HIGH) {
-            const first = RANK_FIRST_HIGH[rankKey];
-            if (first !== 255) {
-                let pieceCode = squareCodes[gr * COLS + first];
-                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
-                const second = RANK_SECOND_HIGH[rankKey];
-                if (second !== 255) {
-                    pieceCode = squareCodes[gr * COLS + second];
-                    if (pieceCode === enemyCannon) return true;
-                }
-            }
-        }
-        if (lines & GENERAL_RANK_LOW) {
-            const first = RANK_FIRST_LOW[rankKey];
-            if (first !== 255) {
-                let pieceCode = squareCodes[gr * COLS + first];
-                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
-                const second = RANK_SECOND_LOW[rankKey];
-                if (second !== 255) {
-                    pieceCode = squareCodes[gr * COLS + second];
-                    if (pieceCode === enemyCannon) return true;
-                }
-            }
-        }
-    }
-    if (lines & (GENERAL_FILE_HIGH | GENERAL_FILE_LOW)) {
-        const fileKey = gr * FILE_OCC_COUNT + state.colOccupancy[gc];
-        if (lines & GENERAL_FILE_HIGH) {
-            const first = FILE_FIRST_HIGH[fileKey];
-            if (first !== 255) {
-                let pieceCode = squareCodes[first * COLS + gc];
-                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
-                const second = FILE_SECOND_HIGH[fileKey];
-                if (second !== 255) {
-                    pieceCode = squareCodes[second * COLS + gc];
-                    if (pieceCode === enemyCannon) return true;
-                }
-            }
-        }
-        if (lines & GENERAL_FILE_LOW) {
-            const first = FILE_FIRST_LOW[fileKey];
-            if (first !== 255) {
-                let pieceCode = squareCodes[first * COLS + gc];
-                if (pieceCode === enemyRook || pieceCode === enemyGeneral) return true;
-                const second = FILE_SECOND_LOW[fileKey];
-                if (second !== 255) {
-                    pieceCode = squareCodes[second * COLS + gc];
-                    if (pieceCode === enemyCannon) return true;
-                }
-            }
-        }
-    }
-
+    do {
+        const pair = rayBlockers(state.occupancy, generalSq, lines);
+        const first = codes[pair & 255];
+        if (first === enemyGeneral || first === enemyGeneral + 1 ||
+            codes[pair >>> 8] === enemyGeneral + 5) return true;
+        lines &= lines - 1;
+    } while (lines);
     return false;
 };
 
@@ -576,6 +528,7 @@ const fillCheckInfoPool = (pool, n) => {
 };
 fillCheckInfoPool(abCheckInfoPool, 64);
 fillCheckInfoPool(qsCheckInfoPool, 64);
+const allEvasionSources = new Int32Array(REL_SQUARES).fill(-1);
 const evasionResolveMask = new Uint8Array(REL_SQUARES);
 const evasionResolveScratch = new Uint8Array(REL_SQUARES);
 
@@ -746,7 +699,7 @@ const fillSearchMoveSortKeys = (moves, moveCount, ttMove, killers, inCheck) => {
 const sortSearchMoves = (moves, moveCount, ttMove, killers, inCheck) => {
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.sortMovesCount++;
-    fillSearchMoveSortKeys(moves, moveCount, ttMove, killers, inCheck);
+    if (moveCount > 1) fillSearchMoveSortKeys(moves, moveCount, ttMove, killers, inCheck);
     for (let i = 1; i < moveCount; i++) {
         const move = moves[i];
         const priority = sortMovePriorityScratch[i];
@@ -860,22 +813,10 @@ const isPinnedGuard = (state, slot) => {
         const occ = isRank ? state.rowOccupancy[r] : state.colOccupancy[c];
         const between = occ & (geometry >>> 3);
         if ((between & (between - 1)) !== 0) return false;
-        let first, second;
-        if (isRank) {
-            const key = c * RANK_OCC_COUNT + occ;
-            first = dir === PIN_RANK_HIGH ? RANK_FIRST_HIGH[key] : RANK_FIRST_LOW[key];
-            if (first === 255) return false;
-            second = dir === PIN_RANK_HIGH ? RANK_SECOND_HIGH[key] : RANK_SECOND_LOW[key];
-            first = r * COLS + first;
-            if (second !== 255) second += r * COLS;
-        } else {
-            const key = r * FILE_OCC_COUNT + occ;
-            first = dir === PIN_FILE_HIGH ? FILE_FIRST_HIGH[key] : FILE_FIRST_LOW[key];
-            if (first === 255) return false;
-            second = dir === PIN_FILE_HIGH ? FILE_SECOND_HIGH[key] : FILE_SECOND_LOW[key];
-            first = first * COLS + c;
-            if (second !== 255) second = second * COLS + c;
-        }
+        // 牵制方向从 1 开始，顺序与将线的四个方向位一致。
+        const pair = rayBlockers(state.occupancy, sq, 1 << (dir - 1));
+        const first = pair & 255;
+        const second = pair >>> 8;
         // 将与保护子之间已有一子时，外侧第一子必须是敌炮。中间为空时还可能被车或将钉住。
         if (between) {
             if (squareCodes[first] !== enemyCannon) return false;
@@ -886,7 +827,7 @@ const isPinnedGuard = (state, slot) => {
                 if (isRank) rank = r;
                 else file = c;
             }
-            if (second !== 255 && squareCodes[second] === enemyCannon) onlySq = second;
+            if (squareCodes[second] === enemyCannon) onlySq = second;
             else if (rank < 0 && file < 0) return false;
         }
     }
@@ -983,7 +924,7 @@ const snapshotLeafWeights = () => {
         leafWThreat === 1 && leafWSafety === 1 && leafWMobility === 1;
 };
 
-// 仅应将和安静着需要扫描己方棋子。按原行列顺序遍历占位格，避免每步维护两份分色行表。
+// 安静着需要扫描己方棋子。按原行列顺序遍历占位格，避免每步维护两份分色行表。
 // 占位格必为活子。对方棋子不推进写指针，下一项会覆盖它。
 const collectOwnSlotsInScanOrder = (state, isRed) => {
     const own = isRed ? state.redSlots : ~state.redSlots;
@@ -1013,80 +954,6 @@ const applyOccupiedSliderHit = (
     }
     if ((targetCode & 7) !== 1) guardBySlot[targetSlot] |= bit;
     return 0;
-};
-
-const isOccupancyRookLegal = (fromSq, toSq, targetCode, rowOccupancy, colOccupancy) => {
-    const r = SQ_ROW[fromSq];
-    const c = SQ_COL[fromSq];
-    const toR = SQ_ROW[toSq];
-    const toC = SQ_COL[toSq];
-    if (toR === r) {
-        const rankKey = c * RANK_OCC_COUNT + rowOccupancy[r];
-        if (toC > c) {
-            const first = RANK_FIRST_HIGH[rankKey];
-            return targetCode === 0 ? (first === 255 || first > toC) : first === toC;
-        }
-        if (toC < c) {
-            const first = RANK_FIRST_LOW[rankKey];
-            return targetCode === 0 ? (first === 255 || first < toC) : first === toC;
-        }
-        return false;
-    }
-    if (toC === c) {
-        const fileKey = r * FILE_OCC_COUNT + colOccupancy[c];
-        if (toR > r) {
-            const first = FILE_FIRST_HIGH[fileKey];
-            return targetCode === 0 ? (first === 255 || first > toR) : first === toR;
-        }
-        if (toR < r) {
-            const first = FILE_FIRST_LOW[fileKey];
-            return targetCode === 0 ? (first === 255 || first < toR) : first === toR;
-        }
-    }
-    return false;
-};
-
-const isOccupancyCannonLegal = (fromSq, toSq, targetCode, rowOccupancy, colOccupancy) => {
-    const r = SQ_ROW[fromSq];
-    const c = SQ_COL[fromSq];
-    const toR = SQ_ROW[toSq];
-    const toC = SQ_COL[toSq];
-    if (toR === r) {
-        const rankKey = c * RANK_OCC_COUNT + rowOccupancy[r];
-        if (toC > c) {
-            if (targetCode === 0) {
-                const first = RANK_FIRST_HIGH[rankKey];
-                return first === 255 || first > toC;
-            }
-            return RANK_SECOND_HIGH[rankKey] === toC;
-        }
-        if (toC < c) {
-            if (targetCode === 0) {
-                const first = RANK_FIRST_LOW[rankKey];
-                return first === 255 || first < toC;
-            }
-            return RANK_SECOND_LOW[rankKey] === toC;
-        }
-        return false;
-    }
-    if (toC === c) {
-        const fileKey = r * FILE_OCC_COUNT + colOccupancy[c];
-        if (toR > r) {
-            if (targetCode === 0) {
-                const first = FILE_FIRST_HIGH[fileKey];
-                return first === 255 || first > toR;
-            }
-            return FILE_SECOND_HIGH[fileKey] === toR;
-        }
-        if (toR < r) {
-            if (targetCode === 0) {
-                const first = FILE_FIRST_LOW[fileKey];
-                return first === 255 || first < toR;
-            }
-            return FILE_SECOND_LOW[fileKey] === toR;
-        }
-    }
-    return false;
 };
 
 // 点棋和应将需要同时生成空着、吃子，车炮按每个方向先空着后吃子的顺序。
@@ -1127,152 +994,73 @@ const appendSearchPseudoMovesForPiece = (moves, from, code, state, targetMask = 
     }
 };
 
-const shortDestHas = (destData, destStart, destEnd, toSq) => {
-    for (let i = destStart; i < destEnd; i++) {
-        if (destData[i] === toSq) return true;
-    }
-    return false;
-};
-
-const blockedDestHas = (destData, destStart, destEnd, toSq, squareCodes) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if ((packed & 127) === toSq) return squareCodes[packed >>> 7] === 0;
-    }
-    return false;
-};
-
-const horseLegDestHas = (destData, destStart, destEnd, toSq, squareCodes) => {
-    for (let i = destStart; i < destEnd; i++) {
-        const packed = destData[i];
-        if (
-            ((packed >>> 7) & 127) !== toSq &&
-            (packed >>> 14) !== toSq
-        ) continue;
-        return squareCodes[packed & 127] === 0;
-    }
-    return false;
-};
-
-// 与 appendSearchPseudoMovesForPiece 同一套几何，只判单步，不生成整表。
+// TT 和杀手着的单步验证。车炮复用牵制表中的两格间掩码，其余棋子与生成器共用短步表。
 const isSearchPseudoLegal = (fromSq, toSq, pieceCode, pieceState) => {
-    const squareCodes = pieceState.squareCodes;
-    const targetCode = squareCodes[toSq];
-    const isRed = pieceCode < 8;
-    if (targetCode !== 0 && (targetCode < 8) === isRed) return false;
-
-    const pieceType = pieceCode & 7;
-    const colorIdx = isRed ? 0 : 1;
-    switch (pieceType) {
-        case 1: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            return shortDestHas(
-                SEARCH_GENERAL_DEST_DATA,
-                SEARCH_GENERAL_DEST_OFF[destBase], SEARCH_GENERAL_DEST_OFF[destBase + 1], toSq
-            );
-        }
-        case 5: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            return shortDestHas(
-                SEARCH_ADVISOR_DEST_DATA,
-                SEARCH_ADVISOR_DEST_OFF[destBase], SEARCH_ADVISOR_DEST_OFF[destBase + 1], toSq
-            );
-        }
-        case 4: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            return blockedDestHas(
-                SEARCH_ELEPHANT_DEST_DATA,
-                SEARCH_ELEPHANT_DEST_OFF[destBase], SEARCH_ELEPHANT_DEST_OFF[destBase + 1],
-                toSq, squareCodes
-            );
-        }
-        case 3:
-            return horseLegDestHas(
-                SEARCH_HORSE_DEST_DATA,
-                SEARCH_HORSE_DEST_OFF[fromSq], SEARCH_HORSE_DEST_OFF[fromSq + 1],
-                toSq, squareCodes
-            );
-        case 7: {
-            const destBase = colorIdx * DEST_OFF_STRIDE + fromSq;
-            return shortDestHas(
-                SEARCH_SOLDIER_DEST_DATA,
-                SEARCH_SOLDIER_DEST_OFF[destBase], SEARCH_SOLDIER_DEST_OFF[destBase + 1], toSq
-            );
-        }
-        case 2:
-            return isOccupancyRookLegal(
-                fromSq, toSq, targetCode, pieceState.rowOccupancy, pieceState.colOccupancy
-            );
-        case 6:
-            return isOccupancyCannonLegal(
-                fromSq, toSq, targetCode, pieceState.rowOccupancy, pieceState.colOccupancy
-            );
-        default:
-            return false;
+    const codes = pieceState.squareCodes;
+    const target = codes[toSq];
+    if (target !== 0 && (target < 8) === (pieceCode < 8)) return false;
+    const type = pieceCode & 7;
+    if (type === 2 || type === 6) {
+        const geometry = PIN_GUARD_GEOMETRY[fromSq * REL_SQUARES + toSq];
+        const dir = geometry & 7;
+        if (!dir || dir === PIN_HORSE) return false;
+        const occ = dir <= PIN_RANK_LOW
+            ? pieceState.rowOccupancy[SQ_ROW[fromSq]]
+            : pieceState.colOccupancy[SQ_COL[fromSq]];
+        const between = occ & (geometry >>> 3);
+        // 炮吃子恰好需要一个炮架，其他情况均不能有阻挡。
+        if (type === 6 && target) return between !== 0 && (between & (between - 1)) === 0;
+        return between === 0;
     }
+
+    const key = pieceCode * REL_SQUARES + fromSq;
+    for (let i = LEAF_OFF[key], n = LEAF_OFF[key + 1]; i < n; i++) {
+        const packed = LEAF_DEST[i];
+        if ((packed & 127) === toSq) return codes[(packed >>> 7) & 127] === 0;
+    }
+    return false;
 };
 
-const markCheckerResolveSquares = (state, generalSq, checkerSq, kind, legSq, mask) => {
-    let marked = 0;
+// 若棋子及其依赖格均未变，能到达的格子一定在检查点的 watches 中。
+// 标出吃将军子、垫子、堵马腿的落点时，同时收集这些格的候选来源。
+const markCheckerResolveSquares = (state, generalSq, checkerSq, kind, legSq, mask, watches) => {
     mask[checkerSq] = 1;
-    marked++;
+    let sources = watches[checkerSq];
     if (kind === CHECK_KIND_HORSE) {
         mask[legSq] = 1;
-        marked++;
-        return marked;
+        return sources | watches[legSq];
     }
-    if (kind === CHECK_KIND_SOLDIER) return marked;
-    const gr = SQ_ROW[generalSq];
-    const gc = SQ_COL[generalSq];
-    const cr = SQ_ROW[checkerSq];
-    const cc = SQ_COL[checkerSq];
-    const squareCodes = state.squareCodes;
-    if (gr === cr) {
-        const lo = gc < cc ? gc : cc;
-        const hi = gc < cc ? cc : gc;
-        const rowBase = gr * COLS;
-        for (let c = lo + 1; c < hi; c++) {
-            const sq = rowBase + c;
-            if (squareCodes[sq] === 0) {
-                mask[sq] = 1;
-                marked++;
-            }
-        }
-        return marked;
+    if (kind === CHECK_KIND_SOLDIER) return sources;
+
+    const step = SQ_ROW[generalSq] === SQ_ROW[checkerSq] ? 1 : COLS;
+    const lo = Math.min(generalSq, checkerSq);
+    const hi = Math.max(generalSq, checkerSq);
+    for (let sq = lo + step; sq < hi; sq += step) {
+        if (state.squareCodes[sq]) continue;
+        mask[sq] = 1;
+        sources |= watches[sq];
     }
-    if (gc === cc) {
-        const lo = gr < cr ? gr : cr;
-        const hi = gr < cr ? cr : gr;
-        for (let r = lo + 1; r < hi; r++) {
-            const sq = r * COLS + gc;
-            if (squareCodes[sq] === 0) {
-                mask[sq] = 1;
-                marked++;
-            }
-        }
-    }
-    return marked;
+    return sources;
 };
 
 const fillResolveSquares = (state, generalSq, checkInfo, mask) => {
     mask.fill(0);
     if (checkInfo.count <= 0) return 0;
-    let marked = markCheckerResolveSquares(
-        state, generalSq, checkInfo.sq[0], checkInfo.kind[0], checkInfo.leg[0], mask
+    // 根节点生成或超过检查点栈时，没有可用的依赖信息，保留全部来源。
+    const tracked = leafPly >= 0 && leafPly < leafDirtySlots.length;
+    const watches = tracked ? leafCheckpoints[leafFrameAtPly[leafPly]].watches : allEvasionSources;
+    let sources = markCheckerResolveSquares(
+        state, generalSq, checkInfo.sq[0], checkInfo.kind[0], checkInfo.leg[0], mask, watches
     );
-    if (checkInfo.count === 1) return marked;
     for (let i = 1; i < checkInfo.count; i++) {
         evasionResolveScratch.fill(0);
-        markCheckerResolveSquares(
-            state, generalSq, checkInfo.sq[i], checkInfo.kind[i], checkInfo.leg[i], evasionResolveScratch
+        sources &= markCheckerResolveSquares(
+            state, generalSq, checkInfo.sq[i], checkInfo.kind[i], checkInfo.leg[i], evasionResolveScratch, watches
         );
-        marked = 0;
-        for (let sq = 0; sq < REL_SQUARES; sq++) {
-            if (mask[sq] && evasionResolveScratch[sq]) marked++;
-            else mask[sq] = 0;
-        }
+        for (let sq = 0; sq < REL_SQUARES; sq++) mask[sq] &= evasionResolveScratch[sq];
     }
-    return marked;
+    // 脏子的可达格可能已变化，必须全保留。多重将军仍按落点交集过滤。
+    return tracked ? sources | leafDirtySlots[leafPly] : sources;
 };
 
 const isCannonScreenSquare = (sq, checkInfo) => {
@@ -1288,20 +1076,22 @@ const generateCheckEvasions = (moves, currentPlayer, pieceState, checkInfo) => {
     const generalSq = isRed ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
     const slotCodes = pieceState.slotCodes;
     const slotToSquare = pieceState.slotToSquare;
-    const resolveCount = fillResolveSquares(pieceState, generalSq, checkInfo, evasionResolveMask);
-
-    scratchMoveCount = 0;
-    const n = collectOwnSlotsInScanOrder(pieceState, isRed);
-    for (let i = 0; i < n; i++) {
-        const slot = scratchOwnScanSlots[i];
-        const sq = slotToSquare[slot];
-        if (sq === generalSq || isCannonScreenSquare(sq, checkInfo)) {
-            appendSearchPseudoMovesForPiece(moves, sq, slotCodes[slot], pieceState);
-        } else if (resolveCount > 0) {
-            appendSearchPseudoMovesForPiece(
-                moves, sq, slotCodes[slot], pieceState, evasionResolveMask
-            );
+    const sources = fillResolveSquares(pieceState, generalSq, checkInfo, evasionResolveMask);
+    // 走将和移开炮架不受上述落点限制，留给试走后的合法性检查。
+    let unrestricted = generalSq < 0 ? 0 : 1 << pieceState.squareToSlot[generalSq];
+    for (let i = 0; i < checkInfo.count; i++) {
+        if (checkInfo.kind[i] === CHECK_KIND_CANNON) {
+            unrestricted |= 1 << pieceState.squareToSlot[checkInfo.leg[i]];
         }
+    }
+    const own = isRed ? pieceState.redSlots : ~pieceState.redSlots;
+    const candidates = (sources | unrestricted) & pieceState.alive & own;
+    const n = collectSlotsInScanOrder(pieceState, isRed, candidates);
+    scratchMoveCount = 0;
+    for (let i = 0; i < n; i++) {
+        const slot = candidateSlots[i];
+        const mask = (unrestricted & (1 << slot)) ? null : evasionResolveMask;
+        appendSearchPseudoMovesForPiece(moves, slotToSquare[slot], slotCodes[slot], pieceState, mask);
     }
     return scratchMoveCount;
 };
@@ -1342,13 +1132,12 @@ const captureSourceMask = (state, isRed) => {
     return alive & (leafDirtySlots[leafPly] | frame.captureSources);
 };
 
-const captureScanSlots = new Uint8Array(32);
-const captureScanKeys = new Uint8Array(32);
+const candidateSlots = new Uint8Array(32);
+const candidateKeys = new Uint8Array(32);
 const blackScanOrder = Uint8Array.from(SQ_ROW, (r, sq) => (ROWS - 1 - r) * COLS + SQ_COL[sq]);
 
-// 同分吃子按原棋盘扫描顺序搜索：红方从小行号开始，黑方从大行号开始，均按列升序。
-const collectCaptureSlotsInScanOrder = (state, isRed) => {
-    let candidates = captureSourceMask(state, isRed);
+// 应将和吃子共用原棋盘扫描顺序：红方从小行号开始，黑方从大行号开始，均按列升序。
+const collectSlotsInScanOrder = (state, isRed, candidates) => {
     let n = 0;
     while (candidates) {
         const bit = candidates & -candidates;
@@ -1357,13 +1146,13 @@ const collectCaptureSlotsInScanOrder = (state, isRed) => {
         const sq = state.slotToSquare[slot];
         const key = isRed ? sq : blackScanOrder[sq];
         let i = n++;
-        while (i > 0 && captureScanKeys[i - 1] > key) {
-            captureScanKeys[i] = captureScanKeys[i - 1];
-            captureScanSlots[i] = captureScanSlots[i - 1];
+        while (i > 0 && candidateKeys[i - 1] > key) {
+            candidateKeys[i] = candidateKeys[i - 1];
+            candidateSlots[i] = candidateSlots[i - 1];
             i--;
         }
-        captureScanKeys[i] = key;
-        captureScanSlots[i] = slot;
+        candidateKeys[i] = key;
+        candidateSlots[i] = slot;
     }
     return n;
 };
@@ -1433,8 +1222,10 @@ const appendQuiets = (moves, end, state, slots, n) => {
 
 const appendGeneratedStagedMoves = (moves, start, currentPlayer, state, capturesOnly) => {
     const isRed = currentPlayer === SIDE_RED;
-    const slots = capturesOnly ? captureScanSlots : scratchOwnScanSlots;
-    const n = capturesOnly ? collectCaptureSlotsInScanOrder(state, isRed) : collectOwnSlotsInScanOrder(state, isRed);
+    const slots = capturesOnly ? candidateSlots : scratchOwnScanSlots;
+    const n = capturesOnly
+        ? collectSlotsInScanOrder(state, isRed, captureSourceMask(state, isRed))
+        : collectOwnSlotsInScanOrder(state, isRed);
     const codes = state.squareCodes;
     const end = capturesOnly
         ? appendCaptures(moves, start, state, isRed, slots, n)
@@ -2423,71 +2214,28 @@ const openingBook = new OpeningBook(
 );
 
 // 收集全部将军者（最多 4 个）。车/将走第一子，炮走第二子，马走无腿，兵走邻格。
+const CHECK_RAY_ORDER = [GENERAL_RANK_LOW, GENERAL_RANK_HIGH, GENERAL_FILE_LOW, GENERAL_FILE_HIGH];
 const collectCheckersFromState = (state, color, out) => {
     out.count = 0;
     const ownIsRed = color === SIDE_RED;
     const generalSq = ownIsRed ? state.redGeneralSq : state.blackGeneralSq;
+    if (generalSq < 0) return out;
     const squareCodes = state.squareCodes;
     const enemyIsRed = !ownIsRed;
     const gr = SQ_ROW[generalSq];
     const gc = SQ_COL[generalSq];
 
-    const rankKey = gc * RANK_OCC_COUNT + state.rowOccupancy[gr];
-    const fileKey = gr * FILE_OCC_COUNT + state.colOccupancy[gc];
-    let first = RANK_FIRST_LOW[rankKey];
-    let second = RANK_SECOND_LOW[rankKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[gr * COLS + first];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) {
-            addChecker(out, gr * COLS + first, CHECK_KIND_RAY);
+    const enemyGeneral = enemyIsRed ? 1 : 9;
+    for (let i = 0; i < CHECK_RAY_ORDER.length; i++) {
+        const pair = rayBlockers(state.occupancy, generalSq, CHECK_RAY_ORDER[i]);
+        const first = pair & 255;
+        const second = pair >>> 8;
+        const pieceCode = squareCodes[first];
+        if (pieceCode === enemyGeneral || pieceCode === enemyGeneral + 1) {
+            addChecker(out, first, CHECK_KIND_RAY);
         }
-        if (second !== 255) {
-            pieceCode = squareCodes[gr * COLS + second];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) {
-                addChecker(out, gr * COLS + second, CHECK_KIND_CANNON, gr * COLS + first);
-            }
-        }
-    }
-    first = RANK_FIRST_HIGH[rankKey];
-    second = RANK_SECOND_HIGH[rankKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[gr * COLS + first];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) {
-            addChecker(out, gr * COLS + first, CHECK_KIND_RAY);
-        }
-        if (second !== 255) {
-            pieceCode = squareCodes[gr * COLS + second];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) {
-                addChecker(out, gr * COLS + second, CHECK_KIND_CANNON, gr * COLS + first);
-            }
-        }
-    }
-    first = FILE_FIRST_LOW[fileKey];
-    second = FILE_SECOND_LOW[fileKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[first * COLS + gc];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) {
-            addChecker(out, first * COLS + gc, CHECK_KIND_RAY);
-        }
-        if (second !== 255) {
-            pieceCode = squareCodes[second * COLS + gc];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) {
-                addChecker(out, second * COLS + gc, CHECK_KIND_CANNON, first * COLS + gc);
-            }
-        }
-    }
-    first = FILE_FIRST_HIGH[fileKey];
-    second = FILE_SECOND_HIGH[fileKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[first * COLS + gc];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) {
-            addChecker(out, first * COLS + gc, CHECK_KIND_RAY);
-        }
-        if (second !== 255) {
-            pieceCode = squareCodes[second * COLS + gc];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) {
-                addChecker(out, second * COLS + gc, CHECK_KIND_CANNON, first * COLS + gc);
-            }
+        if (squareCodes[second] === enemyGeneral + 5) {
+            addChecker(out, second, CHECK_KIND_CANNON, first);
         }
     }
 
@@ -2535,53 +2283,15 @@ const collectCheckersFromState = (state, color, out) => {
 // 占位表将军检测：occupancy 查车/将/炮，再查马和兵。白脸将算第一子为敌将。
 const isKingInCheckAtSquare = (state, color, generalSq) => {
     const ownIsRed = color === SIDE_RED;
+    // 缺将的摆棋局面不在射线表内。保留旧搜索入口的判定（缺帅为真，缺将为假）。
+    // UI 的摆棋检查在调用前已单独处理缺将。
+    if (generalSq < 0) return ownIsRed;
     const squareCodes = state.squareCodes;
     const enemyIsRed = !ownIsRed;
     const gr = SQ_ROW[generalSq];
     const gc = SQ_COL[generalSq];
 
-    const rankKey = gc * RANK_OCC_COUNT + state.rowOccupancy[gr];
-    const fileKey = gr * FILE_OCC_COUNT + state.colOccupancy[gc];
-    let first = RANK_FIRST_LOW[rankKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[gr * COLS + first];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) return true;
-        const second = RANK_SECOND_LOW[rankKey];
-        if (second !== 255) {
-            pieceCode = squareCodes[gr * COLS + second];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) return true;
-        }
-    }
-    first = RANK_FIRST_HIGH[rankKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[gr * COLS + first];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) return true;
-        const second = RANK_SECOND_HIGH[rankKey];
-        if (second !== 255) {
-            pieceCode = squareCodes[gr * COLS + second];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) return true;
-        }
-    }
-    first = FILE_FIRST_LOW[fileKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[first * COLS + gc];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) return true;
-        const second = FILE_SECOND_LOW[fileKey];
-        if (second !== 255) {
-            pieceCode = squareCodes[second * COLS + gc];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) return true;
-        }
-    }
-    first = FILE_FIRST_HIGH[fileKey];
-    if (first !== 255) {
-        let pieceCode = squareCodes[first * COLS + gc];
-        if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) < 3) return true;
-        const second = FILE_SECOND_HIGH[fileKey];
-        if (second !== 255) {
-            pieceCode = squareCodes[second * COLS + gc];
-            if ((pieceCode < 8) === enemyIsRed && (pieceCode & 7) === 6) return true;
-        }
-    }
+    if (touchedLineChecksKing(state, enemyIsRed, generalSq, GENERAL_REL_LINE)) return true;
 
     const horseCheckerData = SEARCH_HORSE_CHECKER_DATA;
     for (let i = SEARCH_HORSE_CHECKER_OFF[generalSq], n = SEARCH_HORSE_CHECKER_OFF[generalSq + 1]; i < n; i++) {
@@ -3055,9 +2765,9 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
     while (candidates) {
         const bit = candidates & -candidates;
         candidates ^= bit;
-        captureScanSlots[n++] = 31 - Math.clz32(bit);
+        candidateSlots[n++] = 31 - Math.clz32(bit);
     }
-    const count = appendCaptures(moves, 0, state, isRed, captureScanSlots, n);
+    const count = appendCaptures(moves, 0, state, isRed, candidateSlots, n);
     if (count > 1) {
         const squareToSlot = state.squareToSlot;
         const material = state.slotMaterial;

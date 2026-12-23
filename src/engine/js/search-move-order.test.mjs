@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
-import { createInitialSearchBoard } from './piece-code.js';
+import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
 import { activePieceStateFor, getValidMovesFromSq, runWithPieceState } from './search.js';
 
 test('opening cannon generates each ray from near to far, including the capture over a screen', () => {
@@ -40,4 +40,59 @@ test('staged move ordering preserves the opening search tree at depth six', () =
     assert.equal(perf.alphaBetaCalls, 68646);
     assert.equal(perf.legalMovesSearched, 86137);
     assert.equal(perf.fastLeafEvalCount, 54115);
+});
+
+test('cannon evasions preserve screen moves, interpositions and search order', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[0][4] = SEARCH_TYPE.general;
+    board[9][3] = 8 + SEARCH_TYPE.general;
+    board[6][4] = 8 + SEARCH_TYPE.cannon;
+    board[2][4] = SEARCH_TYPE.chariot; // The screen can leave the file or take the cannon.
+    board[1][0] = SEARCH_TYPE.chariot;
+    board[2][6] = SEARCH_TYPE.horse;
+    board[3][2] = SEARCH_TYPE.soldier;
+    board[8][2] = 8 + SEARCH_TYPE.chariot;
+    board[4][3] = 8 + SEARCH_TYPE.soldier;
+
+    const engine = createSearchEngine();
+    const result = engine.play({
+        board, turn: 'red', depth: 5, metrics: true, openingBookEnabled: false, ttReuseScope: null
+    });
+    // Reference order and counts from the full-board evasion scan.
+    assert.deepEqual(result.allMovesWithScores.map(({ move }) => [move >>> 7, move & 127]), [
+        [22, 58], [4, 5], [4, 3], [9, 13], [22, 23], [22, 21],
+        [22, 20], [22, 19], [22, 18], [24, 31], [24, 13]
+    ]);
+    assert.equal(result.bestMoveScore, 1505);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 3152);
+});
+
+test('a horse leg block cannot resolve a simultaneous rook check', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[0][4] = SEARCH_TYPE.general;
+    board[9][3] = 8 + SEARCH_TYPE.general;
+    board[2][5] = 8 + SEARCH_TYPE.horse;
+    board[1][0] = SEARCH_TYPE.chariot;
+    board[2][6] = SEARCH_TYPE.horse;
+    board[4][7] = SEARCH_TYPE.cannon;
+    const engine = createSearchEngine();
+    const search = () => engine.play({
+        board, turn: 'red', depth: 5, metrics: true, openingBookEnabled: false, ttReuseScope: null
+    }).allMovesWithScores.map(({ move }) => [move >>> 7, move & 127]);
+
+    assert.deepEqual(search(), [[9, 14], [4, 5], [4, 13]]);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 892);
+    board[4][4] = 8 + SEARCH_TYPE.chariot;
+    assert.deepEqual(search(), [[4, 5]]);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 1165);
+});
+
+test('a red root without its general still has no legal moves', () => {
+    const board = createInitialSearchBoard();
+    board[0][4] = 0;
+    const result = createSearchEngine().play({
+        board, turn: 'red', depth: 3, openingBookEnabled: false, ttReuseScope: null
+    });
+    assert.equal(result.bestMove, null);
+    assert.deepEqual(result.allMovesWithScores, []);
 });

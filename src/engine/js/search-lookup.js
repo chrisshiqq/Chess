@@ -421,3 +421,40 @@ export const LEAF_DEST = (() => {
     LEAF_OFF[16 * REL_SQUARES] = data.length;
     return Uint16Array.from(data);
 })();
+
+// 将军检测只看单侧射线上的两个阻挡。先屏蔽反方向和将本身，
+// 四个方向各用 1024 项即可覆盖全部占位组合。每个偏移占一字节。
+const RAY_STRIDE = 1 << ROWS;
+const RAY_DIRECTION_MASK = 3 * RAY_STRIDE;
+const blockerPairs = new Uint16Array(4 * RAY_STRIDE);
+const rayDescriptors = new Uint32Array(REL_SQUARES * 16);
+for (let dir = 0; dir < 4; dir++) {
+    const file = dir >= 2, high = !(dir & 1);
+    const length = file ? ROWS : COLS, step = file ? COLS : 1;
+    const start = dir * RAY_STRIDE;
+    blockerPairs[start] = REL_SQUARES | (REL_SQUARES << 8);
+    for (let mask = 1; mask < 1 << length; mask++) {
+        const pos = 31 - Math.clz32(high ? mask & -mask : mask);
+        const rest = mask ^ (1 << pos);
+        blockerPairs[start + mask] = pos * step | ((blockerPairs[start + rest] & 255) << 8);
+    }
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const r = SQ_ROW[sq], c = SQ_COL[sq];
+        const index = file ? ROWS + c : r, base = file ? c : r * COLS;
+        const origin = file ? r : c;
+        const mask = (high ? -2 << origin : (1 << origin) - 1) & ((1 << length) - 1);
+        // lines 的最低置位决定本次方向。低 5 位是行列下标，接着 7 位是行首/列首，
+        // 高位是该方向的占位掩码和查表起点。
+        for (let lines = 1 << dir; lines <= GENERAL_REL_LINE; lines += 2 << dir) {
+            rayDescriptors[sq * 16 + lines] = index | (base << 5) | ((start | mask) << 12);
+        }
+    }
+}
+
+// lines 非零。两个偏移同时加上行首或列首，缺失的阻挡落在棋盘后的空白区。
+export const rayBlockers = (occupancy, fromSq, lines) => {
+    const ray = rayDescriptors[(fromSq << 4) | lines];
+    const occ = occupancy[ray & 31];
+    const pair = blockerPairs[(ray >>> 12) & (occ | RAY_DIRECTION_MASK)];
+    return pair + ((ray >>> 5) & 127) * 0x101;
+};
