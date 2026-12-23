@@ -3044,59 +3044,20 @@ const staticSearchEval = (boardHash, state) => {
 // move is in check and must search all evasions.
 const quiescenceMoveBuffers = [];
 
-// 评估缓存命中时，检查点中的未变脏关系仍可直接展开吃子。
-// 变脏棋子沿用原生成器，避免维护完整的跨节点走法列表。
+// 评估缓存命中时没有可复用的叶关系，沿用主搜的吃子生成器。
 const generateQuiescenceMoves = (currentPlayer, moves) => {
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.captureGenCount++;
     const state = activeSearchPieceState;
     const isRed = currentPlayer === SIDE_RED;
-    const sideMask = state.alive & (isRed ? state.redSlots : ~state.redSlots);
-    let count = 0;
-    let dirty = 0;
-    let frame = null;
-
-    if (leafPly >= 0 && leafPly < leafFrameAtPly.length) {
-        frame = leafCheckpoints[leafFrameAtPly[leafPly]];
-        dirty = leafDirtySlots[leafPly];
-        const enemyMask = isRed ? ~state.redSlots : state.redSlots;
-        // 对方目标变脏时，检查点中的目标关系可能已失效，整方回退到原生成器。
-        if ((dirty & enemyMask & state.alive) === 0) {
-            const clean = state.alive & ~dirty;
-            let targetBits = frame.attackedTargets & enemyMask & state.alive;
-            while (targetBits) {
-                const targetBit = targetBits & -targetBits;
-                targetBits ^= targetBit;
-                const target = 31 - Math.clz32(targetBit);
-                let attackers = frame.attacks[target] & clean;
-                const toSq = state.slotToSquare[target];
-                while (attackers) {
-                    const attackerBit = attackers & -attackers;
-                    attackers ^= attackerBit;
-                    const attacker = 31 - Math.clz32(attackerBit);
-                    moves[count++] = (state.slotToSquare[attacker] << 7) | toSq;
-                }
-            }
-            dirty &= sideMask;
-        } else {
-            frame = null;
-        }
+    let candidates = captureSourceMask(state, isRed);
+    let n = 0;
+    while (candidates) {
+        const bit = candidates & -candidates;
+        candidates ^= bit;
+        captureScanSlots[n++] = 31 - Math.clz32(bit);
     }
-
-    if (!frame) {
-        dirty = sideMask;
-    }
-    if (dirty) {
-        let candidates = dirty;
-        let n = 0;
-        while (candidates) {
-            const bit = candidates & -candidates;
-            candidates ^= bit;
-            captureScanSlots[n++] = 31 - Math.clz32(bit);
-        }
-        count = appendCaptures(moves, count, state, isRed, captureScanSlots, n);
-    }
-
+    const count = appendCaptures(moves, 0, state, isRed, captureScanSlots, n);
     if (count > 1) {
         const squareToSlot = state.squareToSlot;
         const material = state.slotMaterial;
@@ -3113,6 +3074,7 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
     return count;
 };
 
+// 叶关系 attackBySlot 直接展开吃子；同分时保留目标槽、攻击槽升序。
 const emitCapturesFromLeafRelations = (moves, targetBits, pieceState) => {
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.emitCapturesFromRelCount++;
