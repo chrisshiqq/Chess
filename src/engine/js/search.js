@@ -138,18 +138,17 @@ const scratchLeafPalaceAttack = new Int32Array(2);
 // 关系 mask：最多 32 子（中国象棋满盘），bit i = piecesInfo[i]
 let leafRelationScratchFresh = false;
 // 关系位图用有符号 32 位字，与 JS 位运算一致。槽 31 占符号位，遍历只判断掩码是否为零。
-// 每方查表范围为目标槽 -1..32（空格、32 个棋子槽、无目标）。
-// 表值 0..31 写攻击，32..63 写保护。空格、无目标和保护己方将都写到
-// 不参与结算的第 64 项，只有攻击会给 attackedTargetMask 贡献位。
 const LEAF_NO_SLOT = 32;
 const LEAF_SIDE_STRIDE = 34;
-const LEAF_IGNORE = 64;
-const scratchLeafRelations = new Int32Array(LEAF_IGNORE + 1);
-const scratchLeafRelationWords = scratchLeafRelations.subarray(0, LEAF_IGNORE);
+// 每个目标只存一个来源掩码，结算时按目标颜色区分攻守。空格 -1、无目标 32
+// 写到两端的哨兵。有效区从第 2 项开始，以便用 8 字节视图成对清零。
+const scratchSourceBuffer = new Int32Array(35);
+const scratchLeafSources = scratchSourceBuffer.subarray(2, 34);
+const scratchLeafRelationPairs = new Float64Array(scratchSourceBuffer.buffer, 8, 16);
+// 最终攻击者仅按受攻击目标读取，守子仅按多攻有守列表读取。全量回退单独清零。
+const scratchLeafRelationWords = new Int32Array(64);
 const scratchLeafAttackBySlot = scratchLeafRelationWords.subarray(0, 32);
-const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32, 64);
-// 同一块缓冲的 8 字节视图，只用来清零。
-const scratchLeafRelationPairs = new Float64Array(scratchLeafRelationWords.buffer, 0, 32);
+const scratchLeafGuardBySlot = scratchLeafRelationWords.subarray(32);
 // 检查点按搜索路径成栈：frame 0 是根局面，路径上每个剩余深度 >= LEAF_CHECKPOINT_MIN_DEPTH 的节点
 // 在父检查点之上增量派生自己的 frame。一个节点只写 frame + 1，祖先用的 frame 都不大于它，
 // 所以回溯时不需要还原任何东西。
@@ -157,7 +156,7 @@ const LEAF_CHECKPOINT_MIN_DEPTH = 2;
 const leafDirtySlots = new Int32Array(64);
 // 最后一步仅因落点换色而受影响的子，叶评估可直接转移其攻守关系。
 const leafTransferSources = new Int32Array(leafDirtySlots.length);
-const leafTransferTarget = new Uint16Array(leafDirtySlots.length);
+const leafTransferTarget = new Uint8Array(leafDirtySlots.length);
 const leafFrameAtPly = new Uint8Array(leafDirtySlots.length);
 const leafCheckpoints = Array.from({ length: leafDirtySlots.length }, createLeafCheckpoint);
 const LEAF_NO_BASE_MOBILITY = new Uint8Array(32);
@@ -219,7 +218,8 @@ const createEmptySearchPieceState = (occupancy = new Uint16Array(ROWS + COLS)) =
     board: null,
     // 行首或列首 + REL_SQUARES 均落到后半段，始终读到 LEAF_NO_SLOT。
     squareToSlot: new Int8Array(REL_SQUARES * 2),
-    relationIndex: new Uint8Array(2 * LEAF_SIDE_STRIDE),
+    enemySlots: new Int32Array(32),
+    guardSlots: new Int32Array(32),
     attackBits: new Int32Array(2 * LEAF_SIDE_STRIDE),
     // 将线没有阻挡时，行首或列首加 REL_SQUARES 指向固定为空的后半段。
     squareCodes: new Uint8Array(REL_SQUARES * 2),
@@ -264,7 +264,6 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     const materialValues = searchMaterialTable(gameStage);
     squareToSlot.fill(-1, 0, REL_SQUARES);
     squareToSlot.fill(LEAF_NO_SLOT, REL_SQUARES);
-    state.relationIndex.fill(LEAF_IGNORE);
     state.attackBits.fill(0);
     squareCodes.fill(0);
     state.occupancy.fill(0);
@@ -296,11 +295,8 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             state.fileBase[slot] = pieceType === 6 ? ROWS * FILE_OCC_COUNT : 0;
             state.leafBase[slot] = code * REL_SQUARES;
             const side = code >>> 3;
-            // 目标槽固定，关系下标和攻击位可并行查表，避免先查下标再取位。
-            const enemyIndex = 1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot;
-            state.relationIndex[enemyIndex] = slot;
-            state.attackBits[enemyIndex] = slotBit;
-            if (pieceType !== 1) state.relationIndex[1 + side * LEAF_SIDE_STRIDE + slot] = 32 + slot;
+            // 仅敌方目标需要参与攻击结算，空格和哨兵对应零。
+            state.attackBits[1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot] = slotBit;
             slotToSquare[slot] = sq;
             squareToSlot[sq] = slot;
             squareCodes[sq] = code;
@@ -346,6 +342,9 @@ const prepareLeafThreats = (state) => {
     const { slotCount, slotCodes, slotMaterial } = state;
     // 单攻且有守时，交换收益只由目标和攻击者的固定子力决定。
     for (let target = 0; target < slotCount; target++) {
+        const enemy = slotCodes[target] < 8 ? ~state.redSlots : state.redSlots;
+        state.enemySlots[target] = enemy;
+        state.guardSlots[target] = (slotCodes[target] & 7) === 1 ? 0 : ~enemy;
         const sign = slotCodes[target] < 8 ? -1 : 1;
         for (let attacker = 0; attacker < slotCount; attacker++) {
             const gain = slotMaterial[target] - slotMaterial[attacker];
@@ -1718,20 +1717,14 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
     const slotToSquare = pieceState.slotToSquare;
     const rowOccupancy = pieceState.rowOccupancy;
     const colOccupancy = pieceState.colOccupancy;
-    const relations = scratchLeafRelations;
-    const indices = pieceState.relationIndex;
+    const relations = scratchSourceBuffer;
     const attacks = pieceState.attackBits;
-    // 每个叶子都要清一次关系缓冲。fill() 是内建函数调用，实测比这 32 次内联写入慢；
-    // 写成循环或抽成函数也都比展开慢。
+    // 每次清零 32 个来源掩码。两端的哨兵从不参与结算。
     const pairs = scratchLeafRelationPairs;
     pairs[0] = 0; pairs[1] = 0; pairs[2] = 0; pairs[3] = 0;
     pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
     pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
     pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
-    pairs[16] = 0; pairs[17] = 0; pairs[18] = 0; pairs[19] = 0;
-    pairs[20] = 0; pairs[21] = 0; pairs[22] = 0; pairs[23] = 0;
-    pairs[24] = 0; pairs[25] = 0; pairs[26] = 0; pairs[27] = 0;
-    pairs[28] = 0; pairs[29] = 0; pairs[30] = 0; pairs[31] = 0;
     let redMobility = 0;
     let blackMobility = 0;
     let redPalace = 0;
@@ -1754,15 +1747,15 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const rankLine = RANK_LINES[pieceState.rankBase[slot] + c * RANK_OCC_COUNT + rowOccupancy[r]];
         const fileLine = FILE_LINES[pieceState.fileBase[slot] + r * FILE_OCC_COUNT + colOccupancy[c]];
         const mobilityValue = ((rankLine >>> 14) & 15) + ((fileLine >>> 14) & 15);
-        const t0 = side + squareToSlot[r * COLS + (rankLine & 127)];
-        const t1 = side + squareToSlot[r * COLS + ((rankLine >>> 7) & 127)];
-        const t2 = side + squareToSlot[c + (fileLine & 127)];
-        const t3 = side + squareToSlot[c + ((fileLine >>> 7) & 127)];
-        relations[indices[t0]] |= bit;
-        relations[indices[t1]] |= bit;
-        relations[indices[t2]] |= bit;
-        relations[indices[t3]] |= bit;
-        attackedTargetMask |= attacks[t0] | attacks[t1] | attacks[t2] | attacks[t3];
+        const t0 = squareToSlot[r * COLS + (rankLine & 127)];
+        const t1 = squareToSlot[r * COLS + ((rankLine >>> 7) & 127)];
+        const t2 = squareToSlot[c + (fileLine & 127)];
+        const t3 = squareToSlot[c + ((fileLine >>> 7) & 127)];
+        relations[2 + t0] |= bit;
+        relations[2 + t1] |= bit;
+        relations[2 + t2] |= bit;
+        relations[2 + t3] |= bit;
+        attackedTargetMask |= attacks[side + t0] | attacks[side + t1] | attacks[side + t2] | attacks[side + t3];
         // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
         const fileBits = (fileLine >>> (25 - color * 7)) & 7;
         const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
@@ -1800,7 +1793,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             const empty0 = t0 >>> 31;
             mobilityValue += empty0;
             palace |= (empty0 & (SEARCH_ATTACK_TARGET[d0] >>> color)) << (d0 & 31);
-            relations[indices[side + t0]] |= bit;
+            relations[2 + t0] |= bit;
             attackedTargetMask |= attacks[side + t0];
 
             const d1 = pair >>> 14;
@@ -1809,7 +1802,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             const empty1 = t1 >>> 31;
             mobilityValue += empty1;
             palace |= (empty1 & (SEARCH_ATTACK_TARGET[d1] >>> color)) << (d1 & 31);
-            relations[indices[side + t1]] |= bit;
+            relations[2 + t1] |= bit;
             attackedTargetMask |= attacks[side + t1];
         }
         const mobilityDelta = mobilityValue - baseMobility[slot];
@@ -1846,7 +1839,7 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
             mobilityValue += empty;
             palace |= (empty & (packed >>> 14)) << (sq & 31);
             const index = side + target;
-            relations[indices[index]] |= bit;
+            relations[2 + target] |= bit;
             attackedTargetMask |= attacks[index];
         }
         const mobilityDelta = mobilityValue - baseMobility[slot];
@@ -1881,10 +1874,10 @@ const refreshLeafCheckpoint = (state, frameIndex) => {
     frame.blackMobility = scratchLeafTotals[5];
     frame.attackedTargets = scratchLeafAttackedTargetMask;
     frame.palaceSources = scratchLeafPalaceSources;
-    frame.relations.set(scratchLeafRelationWords); // Pins depend on the final child position.
+    frame.sourcesByTarget.set(scratchLeafSources);
     frame.captureSources = 0;
     for (let slot = 0; slot < state.slotCount; slot++) {
-        frame.captureSources |= frame.attacks[slot];
+        frame.captureSources |= scratchLeafSources[slot] & state.enemySlots[slot];
     }
     frame.watches.fill(0);
     addLeafWatches(frame, state, alive);
@@ -1921,18 +1914,16 @@ const advanceLeafCheckpoint = (state, frameIndex) => {
     frame.blackMobility = blackMobility;
     frame.palaceSources = (base.palaceSources & keep) | scratchLeafPalaceSources;
 
-    const baseAttacks = base.attacks;
-    const baseGuards = base.guards;
-    const attacks = frame.attacks;
-    const guards = frame.guards;
+    const oldSources = base.sourcesByTarget;
+    const newSources = frame.sourcesByTarget;
     let attackedTargets = 0;
     let captureSources = 0;
-    for (let slot = 0; slot < 32; slot++) {
-        const attackers = scratchLeafAttackBySlot[slot] | (baseAttacks[slot] & keep);
-        attacks[slot] = attackers;
+    for (let slot = 0; slot < state.slotCount; slot++) {
+        const related = scratchLeafSources[slot] | (oldSources[slot] & keep);
+        newSources[slot] = related;
+        const attackers = related & state.enemySlots[slot];
         captureSources |= attackers;
         if (attackers !== 0) attackedTargets |= 1 << slot;
-        guards[slot] = scratchLeafGuardBySlot[slot] | (baseGuards[slot] & keep);
     }
     frame.attackedTargets = attackedTargets;
     frame.captureSources = captureSources;
@@ -1967,19 +1958,10 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
     const frame = leafCheckpoints[leafFrameAtPly[leafPly]];
     buildLeafContributions(pieceState, aliveMask & dirty, frame.mobility);
     if (transfer) {
-        // 落点仍被占，机动力和九宫控制不变。原守子改攻新目标，原攻子改守。
-        // 这里使用未过滤牵制的关系，合并后统一按当前局面过滤。将帅不计守子。
-        const packed = leafTransferTarget[leafPly];
-        const victim = packed >>> 7;
-        const mover = pieceState.squareToSlot[packed & 127];
-        const attackers = frame.guards[victim] & transfer;
-        if (attackers) {
-            scratchLeafAttackBySlot[mover] |= attackers;
-            scratchLeafAttackedTargetMask |= 1 << mover;
-        }
-        if ((pieceState.slotCodes[mover] & 7) !== 1) {
-            scratchLeafGuardBySlot[mover] |= frame.attacks[victim] & transfer;
-        }
+        // 落点仍被占，将关系转给新目标。攻守和牵制均在合并后按当前局面判断。
+        const mover = pieceState.squareToSlot[leafTransferTarget[leafPly]];
+        scratchLeafSources[mover] |= transfer;
+        if (transfer & pieceState.enemySlots[mover]) scratchLeafAttackedTargetMask |= 1 << mover;
     }
     let targets = 0, relevantGuards = 0, targetCount = 0;
     const unguardedThreat = pieceState.unguardedThreat;
@@ -1990,11 +1972,12 @@ const calculateIncrementalLeafRelations = (pieceState, aliveMask) => {
         const bit = candidates & -candidates;
         candidates ^= bit;
         const slot = 31 - Math.clz32(bit);
-        const attacks = scratchLeafAttackBySlot[slot] | (frame.attacks[slot] & keep);
+        const related = scratchLeafSources[slot] | (frame.sourcesByTarget[slot] & keep);
+        const attacks = related & pieceState.enemySlots[slot];
         if (!attacks) continue;
         scratchLeafAttackBySlot[slot] = attacks;
         targets |= bit;
-        const guards = scratchLeafGuardBySlot[slot] | (frame.guards[slot] & keep);
+        const guards = related & pieceState.guardSlots[slot];
         if (!guards) {
             knownThreat += unguardedThreat[slot];
             continue;
@@ -2053,11 +2036,11 @@ const recordLegalTreeMove = (from, to, capturedSlot, capturedCode) => {
         let affected;
         let transfer = 0;
         // 吃子不改变炮架、马腿、象眼的占用状态。若被吃子先前移动过，
-        // 当时就已标记其落点的依赖。将帅没有保护记录，保留完整依赖。
+        // 当时就已标记其落点的依赖。将帅沿用完整依赖。
         if (capturedSlot >= 0 && (capturedCode & 7) !== 1) {
-            affected = base.attacks[capturedSlot] | base.guards[capturedSlot];
+            affected = base.sourcesByTarget[capturedSlot];
             transfer = affected & ~dirty;
-            leafTransferTarget[leafPly] = (capturedSlot << 7) | to;
+            leafTransferTarget[leafPly] = to;
         } else {
             affected = watches[to];
         }

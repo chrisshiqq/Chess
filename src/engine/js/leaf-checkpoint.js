@@ -3,16 +3,13 @@ import { HORSE_NO_DEST, LEAF_DEST, LEAF_OFF, SEARCH_HORSE_DEST_DATA, SEARCH_HORS
 
 export const createLeafCheckpoint = () => {
     const slots = 32;
-    // 与搜索临时区同布局：前 32 项为攻击，后 32 项为保护。
-    const relations = new Int32Array(2 * slots);
     // 父子检查点整块复制，按槽读写仍使用各自的元素宽度。
     const contributionBytes = new Uint8Array(slots * (Int32Array.BYTES_PER_ELEMENT + 1));
     const palace = new Int32Array(contributionBytes.buffer, 0, slots);
     return {
         watches: new Int32Array(ROWS * COLS),
-        relations,
-        attacks: relations.subarray(0, slots),
-        guards: relations.subarray(slots),
+        // 同一目标的攻守来源按颜色互斥，合并后再区分。
+        sourcesByTarget: new Int32Array(slots),
         contributionBytes,
         palace,
         mobility: contributionBytes.subarray(palace.byteLength),

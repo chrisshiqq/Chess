@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
-import { createInitialSearchBoard } from './piece-code.js';
+import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
+import { activePieceStateFor } from './search.js';
 import { HORSE_DEST } from './search-lookup.js';
 
 function watches(code, from, blockers) {
@@ -78,6 +79,34 @@ test('cannons watch beyond the second blocker only up to the enemy palace edge o
         const mask = watches(code, 40, [22, 31, 49, 58]);
         assert.equal(mask[40 + 3 * step], 1);
         assert.equal(mask[40 - 3 * step], 0);
+    }
+});
+
+test('merged leaf sources split by target color and never guard a general across roots', () => {
+    const engine = createSearchEngine();
+    const sparse = Array.from({ length: 10 }, () => Array(9).fill(0));
+    sparse[0][4] = SEARCH_TYPE.general;
+    sparse[3][0] = 8 + SEARCH_TYPE.chariot;
+    sparse[6][8] = SEARCH_TYPE.chariot;
+    sparse[9][3] = 8 + SEARCH_TYPE.general;
+    for (const board of [createInitialSearchBoard(), sparse]) {
+        let root;
+        engine.play({
+            board, turn: 'red', depth: 1, openingBookEnabled: false, ttReuseScope: null,
+            progress: ({ phase }) => {
+                if (phase === 'root-eval') root = activePieceStateFor(board);
+            }
+        });
+        const codes = board.flat().filter(Boolean);
+        for (const [target, code] of codes.entries()) {
+            const general = (code & 7) === SEARCH_TYPE.general;
+            for (const [source, other] of codes.entries()) {
+                const enemy = (other < 8) !== (code < 8);
+                const bit = 1 << source;
+                assert.equal(!!(root.enemySlots[target] & bit), enemy);
+                assert.equal(!!(root.guardSlots[target] & bit), !general && !enemy);
+            }
+        }
     }
 });
 
