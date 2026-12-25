@@ -1,5 +1,5 @@
 import { COLS, ROWS, REL_SQUARES, SQ_COL, SQ_ROW } from './board.js';
-import { LEAF_DEST, LEAF_OFF } from './search-lookup.js';
+import { HORSE_NO_DEST, LEAF_DEST, LEAF_OFF, SEARCH_HORSE_DEST_DATA, SEARCH_HORSE_DEST_OFF } from './search-lookup.js';
 
 export const createLeafCheckpoint = () => {
     const slots = 32;
@@ -63,6 +63,17 @@ export function addLeafWatches(frame, state, sources) {
                 palaceFile ? (code < 8 ? 9 : 2) - row : 0);
             watchRay(watches, squareCodes, bit, sq, -1, col, blockers, palaceRank ? col - 3 : 0);
             watchRay(watches, squareCodes, bit, sq, 1, COLS - 1 - col, blockers, palaceRank ? 5 - col : 0);
+        } else if (type === 3) {
+            // 一条腿只登记一次，腿被挡时两个落点都不需要监听。
+            for (let i = SEARCH_HORSE_DEST_OFF[sq], end = SEARCH_HORSE_DEST_OFF[sq + 1]; i < end; i++) {
+                const pair = SEARCH_HORSE_DEST_DATA[i];
+                const leg = pair & 127;
+                watches[leg] |= bit;
+                if (squareCodes[leg]) continue;
+                watches[(pair >>> 7) & 127] |= bit;
+                const second = pair >>> 14;
+                if (second !== HORSE_NO_DEST) watches[second] |= bit;
+            }
         } else {
             const key = code * REL_SQUARES + sq;
             for (let i = LEAF_OFF[key], end = LEAF_OFF[key + 1]; i < end; i++) {
@@ -70,7 +81,7 @@ export function addLeafWatches(frame, state, sources) {
                 const leg = (packed >>> 7) & 127;
                 if (leg !== REL_SQUARES) {
                     watches[leg] |= bit;
-                    // 被挡时先忽略落点，腾空马腿或象眼本身就会触发重算。
+                    // 象眼腾空时会触发重算。
                     if (squareCodes[leg]) continue;
                 }
                 watches[packed & 127] |= bit;

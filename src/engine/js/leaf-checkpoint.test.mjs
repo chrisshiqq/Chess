@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
 import { createInitialSearchBoard } from './piece-code.js';
+import { HORSE_DEST } from './search-lookup.js';
 
 function watches(code, from, blockers) {
     const frame = createLeafCheckpoint();
@@ -28,6 +29,38 @@ test('blocked horses and elephants watch the blocker until their destinations op
             assert.equal(open[to], 1);
         }
     }
+});
+
+test('grouped horse watches match each individual destination, including board edges', () => {
+    for (const [from, moves] of HORSE_DEST.entries()) {
+        const legs = new Set(moves.map(m => m.br * 9 + m.bc));
+        for (const blocked of [-1, ...legs]) {
+            const expected = new Int32Array(90);
+            expected[from] = 1;
+            for (const { r, c, br, bc } of moves) {
+                const leg = br * 9 + bc;
+                expected[leg] = 1;
+                if (leg !== blocked) expected[r * 9 + c] = 1;
+            }
+            assert.deepEqual(watches(3, from, blocked < 0 ? [] : [blocked]), expected);
+        }
+    }
+});
+
+test('grouped horse evaluation preserves the search with edge horses and palace attacks', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    for (const [sq, code] of [
+        [4, 1], [84, 9], [2, 3], [61, 3], [26, 11], [78, 11],
+        [58, 7], [14, 15], [56, 15], [71, 6], [17, 14]
+    ]) board[Math.floor(sq / 9)][sq % 9] = code;
+    const engine = createSearchEngine();
+    const result = engine.play({
+        board, turn: 'red', depth: 5, openingBookEnabled: false, metrics: true, ttReuseScope: null
+    });
+    // Reference results from the per-destination horse evaluator.
+    assert.equal(result.bestMove, (61 << 7) | 78);
+    assert.equal(result.bestMoveScore, 297);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 3595);
 });
 
 test('cannons watch beyond the second blocker only up to the enemy palace edge or third blocker', () => {

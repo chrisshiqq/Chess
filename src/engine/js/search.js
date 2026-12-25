@@ -59,6 +59,7 @@ import {
 import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
 import {
     SEARCH_CODE_TO_ZOBRIST,
+    SEARCH_TYPE,
     cellToSearchCode
 } from './piece-code.js';
 import {
@@ -235,7 +236,8 @@ const createEmptySearchPieceState = (occupancy = new Uint16Array(ROWS + COLS)) =
     leafBase: new Uint16Array(32),
     singleThreat: new Int16Array(32 * 32),
     slotToSquare: new Uint8Array(32),
-    // 槽号和颜色固定，吃子、撤销只翻转 alive 中的一位。
+    // 每种棋子的槽位在一次搜索中固定。吃子、撤销只翻转 alive 中的一位。
+    typeSlots: new Int32Array(8),
     redSlots: 0,
     alive: 0,
     nullMoveMaterialMask: 0,
@@ -256,6 +258,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     const rowOccupancy = state.rowOccupancy;
     const colOccupancy = state.colOccupancy;
     const slotCodes = state.slotCodes;
+    const typeSlots = state.typeSlots;
     const slotMaterial = state.slotMaterial;
     const slotToSquare = state.slotToSquare;
     const materialValues = searchMaterialTable(gameStage);
@@ -266,6 +269,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     squareCodes.fill(0);
     state.occupancy.fill(0);
     slotCodes.fill(0);
+    typeSlots.fill(0);
     slotMaterial.fill(0);
     slotToSquare.fill(0);
     state.materialValues = materialValues;
@@ -277,9 +281,6 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     let evalVerificationHash = 0;
     let redSlots = 0;
     let alive = 0;
-    let nullMoveMaterialMask = 0;
-    let sliderMask = 0;
-    let generalSlotMask = 0;
     for (let r = 0; r < ROWS; r++) {
         for (let c = 0; c < COLS; c++) {
             const code = cellToSearchCode(board[r][c]);
@@ -289,6 +290,7 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             const pieceType = code & 7;
             const slotBit = 1 << slot;
             alive |= slotBit;
+            typeSlots[pieceType] |= slotBit;
             slotCodes[slot] = code;
             state.rankBase[slot] = pieceType === 6 ? COLS * RANK_OCC_COUNT : 0;
             state.fileBase[slot] = pieceType === 6 ? ROWS * FILE_OCC_COUNT : 0;
@@ -305,17 +307,12 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
             rowOccupancy[r] |= 1 << c;
             colOccupancy[c] |= 1 << r;
             evalVerificationHash ^= EVAL_VERIFY_HASH_BY_CODE[code][sq];
-            if (pieceType === 2 || pieceType === 3 || pieceType === 6) {
-                nullMoveMaterialMask |= slotBit;
-            }
             const materialValue = materialValues[pieceType];
             // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
             slotMaterial[slot] = materialValue;
             state.signedMaterial[slot] = code < 8 ? materialValue : -materialValue;
             const unguarded = pieceType === 1 ? CHECK_BONUS : materialValue;
             state.unguardedThreat[slot] = code < 8 ? -unguarded : unguarded;
-            if (pieceType === 2 || pieceType === 6) sliderMask |= slotBit;
-            if (pieceType === 1) generalSlotMask |= slotBit;
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
                 if (pieceType === 1) redGeneralSq = sq;
@@ -332,9 +329,9 @@ const loadSearchPieceState = (state, board, gameStage = 'mid') => {
     state.board = board;
     state.redSlots = redSlots;
     state.alive = alive;
-    state.nullMoveMaterialMask = nullMoveMaterialMask;
-    state.sliderMask = sliderMask;
-    state.generalSlotMask = generalSlotMask;
+    state.sliderMask = typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon];
+    state.nullMoveMaterialMask = state.sliderMask | typeSlots[SEARCH_TYPE.horse];
+    state.generalSlotMask = typeSlots[SEARCH_TYPE.general];
     state.netMaterial = netMaterial;
     state.netPosition = netPosition;
     state.redGeneralSq = redGeneralSq;
@@ -1770,6 +1767,51 @@ const buildLeafContributions = (pieceState, sourceMask, baseMobility, snapshot =
         const fileBits = (fileLine >>> (25 - color * 7)) & 7;
         const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
             LEAF_FILE_PALACE[(color * COLS + c) * 8 + fileBits];
+        const mobilityDelta = mobilityValue - baseMobility[slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+        if (snapshot) {
+            snapshot.mobility[slot] = mobilityValue;
+            snapshot.palace[slot] = palace;
+            if (palace !== 0) palaceSources |= bit;
+        }
+    }
+    // sourceMask 已排除被吃的子。每条马腿只查一次，边线可能只有一个落点。
+    let horses = sourceMask & pieceState.typeSlots[SEARCH_TYPE.horse];
+    sourceMask ^= horses;
+    while (horses) {
+        const slot = 31 - Math.clz32(horses);
+        const bit = 1 << slot;
+        horses ^= bit;
+        const fromSq = slotToSquare[slot];
+        const color = slotCodes[slot] >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let palace = 0, mobilityValue = 0;
+        for (let i = SEARCH_HORSE_DEST_OFF[fromSq], n = SEARCH_HORSE_DEST_OFF[fromSq + 1]; i < n; i++) {
+            const pair = SEARCH_HORSE_DEST_DATA[i];
+            if (squareCodes[pair & 127]) continue;
+            const d0 = (pair >>> 7) & 127;
+            const t0 = squareToSlot[d0];
+            const empty0 = t0 >>> 31;
+            mobilityValue += empty0;
+            palace |= (empty0 & (SEARCH_ATTACK_TARGET[d0] >>> color)) << (d0 & 31);
+            relations[indices[side + t0]] |= bit;
+            attackedTargetMask |= attacks[side + t0];
+
+            const d1 = pair >>> 14;
+            if (d1 === HORSE_NO_DEST) continue;
+            const t1 = squareToSlot[d1];
+            const empty1 = t1 >>> 31;
+            mobilityValue += empty1;
+            palace |= (empty1 & (SEARCH_ATTACK_TARGET[d1] >>> color)) << (d1 & 31);
+            relations[indices[side + t1]] |= bit;
+            attackedTargetMask |= attacks[side + t1];
+        }
         const mobilityDelta = mobilityValue - baseMobility[slot];
         if (color === 0) {
             redMobility += mobilityDelta;

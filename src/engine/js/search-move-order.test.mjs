@@ -4,6 +4,27 @@ import { createSearchEngine } from '../core/search-engine.js';
 import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
 import { activePieceStateFor, getValidMovesFromSq, runWithPieceState } from './search.js';
 
+test('piece type masks include slot 31 and reset when loading a different root', () => {
+    const sparse = Array.from({ length: 10 }, () => Array(9).fill(0));
+    sparse[0][4] = SEARCH_TYPE.general;
+    sparse[9][3] = SEARCH_TYPE.general + 8;
+    for (const board of [createInitialSearchBoard(), sparse]) {
+        runWithPieceState(board, () => {
+            const state = activePieceStateFor(board);
+            const { typeSlots, redSlots } = state;
+            const expected = new Int32Array(8);
+            board.flat().forEach((code, sq) => {
+                if (code) expected[code & 7] |= 1 << state.squareToSlot[sq];
+            });
+            assert.deepEqual(typeSlots, expected);
+            assert.equal(typeSlots[SEARCH_TYPE.chariot] & ~redSlots, board === sparse ? 0 : (1 << 23) | (1 << 31));
+            assert.equal(state.sliderMask, typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon]);
+            assert.equal(state.nullMoveMaterialMask, state.sliderMask | typeSlots[SEARCH_TYPE.horse]);
+            assert.equal(state.generalSlotMask, typeSlots[SEARCH_TYPE.general]);
+        });
+    }
+});
+
 test('opening cannon generates each ray from near to far, including the capture over a screen', () => {
     const board = createInitialSearchBoard();
     runWithPieceState(board, () => {
