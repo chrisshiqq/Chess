@@ -3,7 +3,8 @@ import test from 'node:test';
 import { COLS, REL_SQUARES, ROWS } from './board.js';
 import {
     ADVISOR_DEST, ELEPHANT_DEST, FILE_LINES, GENERAL_DEST, HORSE_DEST,
-    LEAF_DEST, LEAF_FILE_PALACE, LEAF_OFF, LEAF_RANK_PALACE, RANK_LINES, SOLDIER_DEST
+    HORSE_NO_DEST, LEAF_HORSE_PAIRS, SEARCH_ATTACK_TARGET, SEARCH_HORSE_DEST_DATA, SEARCH_HORSE_DEST_OFF,
+    LEAF_DEST, LEAF_FILE_PALACE, LEAF_OFF, LEAF_RANK_PALACE, LEAF_PIECE_SQUARE, RANK_LINES, SOLDIER_DEST
 } from './search-lookup.js';
 
 test('leaf lines preserve both targets, mobility and control for every occupancy', () => {
@@ -76,6 +77,61 @@ test('leaf short moves preserve the leg, destination and enemy palace for both c
                 assert.equal((word >>> 7) & 127, br === undefined ? REL_SQUARES : br * COLS + bc);
                 assert.equal(word >>> 14, Number(c >= 3 && c <= 5 && (side ? r <= 2 : r >= 7)));
             }
+        }
+    }
+});
+
+test('leaf horse pairs preserve legs and both palace flags, including single destinations', () => {
+    for (const code of [3, 11]) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            const word = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
+            assert.equal(word & 65535, SEARCH_HORSE_DEST_OFF[sq]);
+            assert.equal(word >>> 16, SEARCH_HORSE_DEST_OFF[sq + 1]);
+        }
+    }
+    for (const [i, pair] of SEARCH_HORSE_DEST_DATA.entries()) {
+        const word = LEAF_HORSE_PAIRS[i];
+        assert.equal(word & 0x1fffff, pair);
+        assert.equal((word >>> 21) & 3, SEARCH_ATTACK_TARGET[(pair >>> 7) & 127]);
+        const second = pair >>> 14;
+        assert.equal(word >>> 23, second === HORSE_NO_DEST ? 0 : SEARCH_ATTACK_TARGET[second]);
+    }
+});
+
+test('leaf packed short moves preserve every destination, eye and palace flag', () => {
+    for (const code of [1, 4, 5, 7, 9, 12, 13, 15]) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            const key = code * REL_SQUARES + sq;
+            let word = LEAF_PIECE_SQUARE[key];
+            const start = LEAF_OFF[key], end = LEAF_OFF[key + 1];
+            if ((code & 7) === 4) {
+                assert.equal(word & 65535, start);
+                assert.equal(word >>> 16, end);
+                for (let i = start; i < end; i++) assert.equal(LEAF_DEST[i] >>> 14, 0);
+            } else {
+                assert.ok(end - start <= 4);
+                for (let i = start; i < end; i++) {
+                    const packed = LEAF_DEST[i];
+                    assert.equal((packed >>> 7) & 127, REL_SQUARES);
+                    assert.equal((word & 127) - 1, packed & 127);
+                    assert.equal((word >>> 7) & 1, packed >>> 14);
+                    word >>>= 8;
+                }
+                assert.equal(word, 0);
+            }
+        }
+    }
+});
+
+test('leaf slider keys select the correct line blocks for both colors', () => {
+    for (const code of [2, 6, 10, 14]) {
+        const cannon = (code & 7) === 6;
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            const r = Math.floor(sq / COLS), c = sq % COLS;
+            const word = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
+            assert.equal(word & 255, r | (c << 4));
+            assert.equal(word & 0xfe00, (c + (cannon ? COLS : 0)) << COLS);
+            assert.equal(word >>> 16, (r + (cannon ? ROWS : 0)) << ROWS);
         }
     }
 });

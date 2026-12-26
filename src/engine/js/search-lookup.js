@@ -422,6 +422,52 @@ export const LEAF_DEST = (() => {
     return Uint16Array.from(data);
 })();
 
+// 低 21 位保留马腿及两个落点。第 21、23 位起各放一组红黑九宫标志。
+export const LEAF_HORSE_PAIRS = SEARCH_HORSE_DEST_DATA.map(pair => {
+    const d0 = (pair >>> 7) & 127;
+    const d1 = pair >>> 14;
+    const flags1 = d1 === HORSE_NO_DEST ? 0 : SEARCH_ATTACK_TARGET[d1];
+    return pair | (SEARCH_ATTACK_TARGET[d0] << 21) | (flags1 << 23);
+});
+
+// 用棋子码和起点索引叶评估数据。车炮各用 16 位存行、列查表基址。低 8 位另存行列号。
+// 马和象分别存 LEAF_HORSE_PAIRS 和 LEAF_DEST 的首尾下标。象不能过河，不会控制对方九宫。
+// 将、士、兵最多四个落点，每字节存格号加一（零表示结束）和九宫标志。
+export const LEAF_PIECE_SQUARE = (() => {
+    const words = new Uint32Array(16 * REL_SQUARES);
+    for (const code of [3, 11]) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            words[code * REL_SQUARES + sq] = SEARCH_HORSE_DEST_OFF[sq] | (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
+        }
+    }
+    for (const code of [2, 6, 10, 14]) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            const r = SQ_ROW[sq], c = SQ_COL[sq];
+            const cannon = (code >>> 2) & 1;
+            const rank = (c + cannon * COLS) * RANK_OCC_COUNT;
+            const file = (r + cannon * ROWS) * FILE_OCC_COUNT;
+            words[code * REL_SQUARES + sq] = rank | (file << 16) | r | (c << 4);
+        }
+    }
+    for (const code of [1, 4, 5, 7, 9, 12, 13, 15]) {
+        for (let sq = 0; sq < REL_SQUARES; sq++) {
+            const key = code * REL_SQUARES + sq;
+            const start = LEAF_OFF[key], end = LEAF_OFF[key + 1];
+            if ((code & 7) === 4) {
+                words[key] = start | (end << 16);
+                continue;
+            }
+            let word = 0;
+            for (let i = end - 1; i >= start; i--) {
+                const dest = LEAF_DEST[i];
+                word = (word << 8) | ((dest & 127) + 1) | ((dest >>> 14) << 7);
+            }
+            words[key] = word;
+        }
+    }
+    return words;
+})();
+
 // 将军检测只看单侧射线上的两个阻挡。先屏蔽反方向和将本身，
 // 四个方向各用 1024 项即可覆盖全部占位组合。每个偏移占一字节。
 const RAY_STRIDE = 1 << ROWS;
