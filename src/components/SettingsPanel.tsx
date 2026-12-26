@@ -13,7 +13,7 @@ import {
 
 const SKIN_OPTIONS: Skin[] = ['stone-board', 'wood-board', 'paper-board', 'glass-board'];
 const MATERIAL_OPTIONS: PieceMaterial[] = ['wood', 'stone', 'metal', 'glass'];
-const SEARCH_DEPTH_OPTIONS = [8, 9, 10, 11, 12, 13, 14];
+const SEARCH_DEPTH_OPTIONS = [10, 11, 12, 13, 14];
 const ANALYSIS_SCALE_OPTIONS = [10, 20, 30, 40, 50];
 const WEIGHT_FIELDS: Array<{ key: keyof ValueWeights; label: string }> = [
     { key: 'material', label: 'Material' },

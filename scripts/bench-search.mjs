@@ -26,7 +26,7 @@ function printCpuProfile(profileDir, priorFiles) {
       totals.set(label, (totals.get(label) || 0) + (profile.timeDeltas[i] || 0));
     }
   }
-  const entries = [...totals.entries()].filter(([name]) => /@(search|movegen|board)\.js:/.test(name));
+  const entries = [...totals.entries()].filter(([name]) => /@(search|search-lookup|leaf-checkpoint|transposition-table|movegen|board)\.js:/.test(name));
   const display = entries.length ? entries : [...totals.entries()];
   const totalUs = display.reduce((sum, [, us]) => sum + us, 0);
   if (!totalUs) return;
