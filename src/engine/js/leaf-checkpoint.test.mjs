@@ -82,7 +82,7 @@ test('cannons watch beyond the second blocker only up to the enemy palace edge o
     }
 });
 
-test('merged leaf sources split by target color and never guard a general across roots', () => {
+test('leaf color and general masks follow the root after switching boards', () => {
     const engine = createSearchEngine();
     const sparse = Array.from({ length: 10 }, () => Array(9).fill(0));
     sparse[0][4] = SEARCH_TYPE.general;
@@ -91,22 +91,23 @@ test('merged leaf sources split by target color and never guard a general across
     sparse[9][3] = 8 + SEARCH_TYPE.general;
     for (const board of [createInitialSearchBoard(), sparse]) {
         let root;
-        engine.play({
-            board, turn: 'red', depth: 1, openingBookEnabled: false, ttReuseScope: null,
+        const result = engine.play({
+            board, turn: 'red', depth: 3, openingBookEnabled: false, ttReuseScope: null, metrics: true,
             progress: ({ phase }) => {
                 if (phase === 'root-eval') root = activePieceStateFor(board);
             }
         });
         const codes = board.flat().filter(Boolean);
-        for (const [target, code] of codes.entries()) {
-            const general = (code & 7) === SEARCH_TYPE.general;
-            for (const [source, other] of codes.entries()) {
-                const enemy = (other < 8) !== (code < 8);
-                const bit = 1 << source;
-                assert.equal(!!(root.enemySlots[target] & bit), enemy);
-                assert.equal(!!(root.guardSlots[target] & bit), !general && !enemy);
-            }
+        let reds = 0, generals = 0;
+        for (const [slot, code] of codes.entries()) {
+            if (code < 8) reds |= 1 << slot;
+            if ((code & 7) === SEARCH_TYPE.general) generals |= 1 << slot;
         }
+        assert.equal(root.redSlots, reds);
+        assert.equal(root.generalSlotMask, generals);
+        // Reference results with separate enemy and guard tables, including slot 31.
+        assert.deepEqual([result.bestMove, result.bestMoveScore, engine.snapshotPerfStats().alphaBetaCalls],
+            board === sparse ? [7993, 100002, 432] : [2469, 728, 2853]);
     }
 });
 
