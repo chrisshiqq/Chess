@@ -38,7 +38,7 @@ const setupGeneralSquare = (state, side) =>
 
 // Setup positions may intentionally omit one or both generals.
 const isKingInCheckForSetupState = (state, side) =>
-    setupGeneralSquare(state, side) < 0 || isKingInCheckFromState(state, side);
+    setupGeneralSquare(state, side) < 0 || isKingInCheckFromState(side);
 
 const ATTACK_WORDS = 3;
 const scratchRedAttack = new Uint32Array(ATTACK_WORDS);
@@ -312,7 +312,7 @@ const fillCannonRelations = (squareCodes, info, pieceAtSq, relCtx) => {
 const applyPinnedGuardFilterToRelations = (board, piecesInfo, boardInfo) => {
     runWithPieceState(board, () => {
         const state = activeSearchPieceState;
-        const pinnedSlots = collectPinnedGuardSlots(state);
+        const pinnedSlots = collectPinnedGuardSlots();
         if (pinnedSlots === 0) return;
         const squareToSlot = state.squareToSlot;
         const guardMask = boardInfo.guardMask;
@@ -512,7 +512,7 @@ const calculateDerivedValues = (board, piecesInfo, currentPlayer = null, boardIn
         if (inCheck) {
             const state = activeSearchPieceState;
             if (state && setupGeneralSquare(state, currentPlayer) >= 0) {
-                checkInfo = collectCheckersFromState(state, currentPlayer, scratchLegalCheckInfo);
+                checkInfo = collectCheckersFromState(currentPlayer, scratchLegalCheckInfo);
             }
         }
         let hasMoves = false;
@@ -731,7 +731,7 @@ export const getValidMoves = (board, pos, wasInCheck = null, checkInfo = null) =
         if (!inCheck) return getValidMovesFromSq(fromSq, false, null);
         if (setupGeneralSquare(state, side) < 0) return [];
         const info = (wasInCheck == null ? null : checkInfo) ??
-            collectCheckersFromState(state, side, scratchLegalCheckInfo);
+            collectCheckersFromState(side, scratchLegalCheckInfo);
         return getValidMovesFromSq(fromSq, true, info);
     });
 
@@ -749,7 +749,7 @@ export const checkGameState = (board, turn, piecesInfo = null, boardInfo = null)
         if (setupGeneralSquare(state, side) < 0) return;
         let checkInfo = null;
         if (inCheck) {
-            checkInfo = collectCheckersFromState(state, side, scratchLegalCheckInfo);
+            checkInfo = collectCheckersFromState(side, scratchLegalCheckInfo);
         }
         const wantRed = side === SIDE_RED;
         for (let r = 0; r < ROWS; r++) {

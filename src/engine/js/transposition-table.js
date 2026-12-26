@@ -14,7 +14,7 @@ export const TT_FLAG_UPPER = 2;
 const TT_W0_CHECK_MASK = 0x0400FFFF;
 const ttCheckBits = (check) => (check & 0xFFFF) | ((check << 10) & 0x04000000);
 const TT_W0_GEN_SHIFT = 16;
-const TT_W0_GEN_CLEAR = 0xFF00FFFF;
+const TT_W0_GEN_CLEAR = ~0x00FF0000;
 export const TT_W0_FLAG_SHIFT = 24;
 export const TT_W0_DEPTH_SHIFT = 27;
 const TT_W1_VALUE_MASK = 0x3FFFF;
@@ -38,7 +38,7 @@ export class TranspositionTable {
         this.reuseScope = null;
         this.lastSearchPly = null;
         this.occupiedApprox = 0;
-        this.data = new Uint32Array(n << 1);
+        this.data = new Int32Array(n << 1);
 
         this.stats = {
             hits: 0,
@@ -71,7 +71,7 @@ export class TranspositionTable {
         this.reuseScope = null;
         this.lastSearchPly = null;
         this.occupiedApprox = 0;
-        this.data = new Uint32Array(n << 1);
+        this.data = new Int32Array(n << 1);
         return true;
     }
 
@@ -87,7 +87,7 @@ export class TranspositionTable {
         this.data[base + 1] = (v & TT_W1_VALUE_MASK) | ((move & TT_W1_MOVE_MASK) << TT_W1_MOVE_SHIFT);
     }
 
-    store(key, check, depth, value, flag, bestMove = null) {
+    store(key, check, depth, value, flag, bestMove) {
         const checkBits = ttCheckBits(check);
         const base = ((key >>> 0) & this.mask) << 1;
         const word0 = this.data[base];
@@ -97,7 +97,6 @@ export class TranspositionTable {
             ? slotGen === gen
             : slotGen !== 0 && ((gen - slotGen) >>> 0) <= this.retainedGenerations;
         const flagCode = flag;
-        const move = bestMove || 0;
 
         if (live && (word0 & TT_W0_CHECK_MASK) === checkBits) {
             if (collectSearchMetrics) this.stats.updatedStores++;
@@ -111,7 +110,7 @@ export class TranspositionTable {
                 this.data[base] = (word0 & TT_W0_GEN_CLEAR) | (gen << TT_W0_GEN_SHIFT);
                 return;
             }
-            this._writeSlot(base, checkBits, gen, flagCode, depth, value, move);
+            this._writeSlot(base, checkBits, gen, flagCode, depth, value, bestMove);
             if (collectSearchMetrics) this.stats.stores++;
             return;
         }
@@ -136,7 +135,7 @@ export class TranspositionTable {
             this.occupiedApprox++;
         }
 
-        this._writeSlot(base, checkBits, gen, flagCode, depth, value, move);
+        this._writeSlot(base, checkBits, gen, flagCode, depth, value, bestMove);
         if (collectSearchMetrics) this.stats.stores++;
     }
 

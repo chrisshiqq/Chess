@@ -34,6 +34,25 @@ test('opening cannon generates each ray from near to far, including the capture 
     });
 });
 
+test('a nested board leaves the outer position untouched', () => {
+    const outer = createInitialSearchBoard();
+    const inner = Array.from({ length: 10 }, () => Array(9).fill(0));
+    inner[0][4] = SEARCH_TYPE.general;
+    inner[9][3] = 8 + SEARCH_TYPE.general;
+    inner[5][0] = SEARCH_TYPE.chariot;
+    runWithPieceState(outer, () => {
+        const state = activePieceStateFor(outer);
+        const before = structuredClone(state);
+        runWithPieceState(inner, () => {
+            assert.equal(activePieceStateFor(outer), null);
+            assert.equal(activePieceStateFor(inner).slotCount, 3);
+            assert.ok(getValidMovesFromSq(45, false, null).length > 0);
+        });
+        assert.equal(activePieceStateFor(outer), state);
+        assert.deepEqual(state, before);
+    });
+});
+
 test('capture and quiet probes restore the parent position for both colors', () => {
     const board = createInitialSearchBoard();
     runWithPieceState(board, () => {

@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
-import { addLeafWatches, createLeafCheckpoint } from './leaf-checkpoint.js';
+import { addLeafWatches, frameWatches } from './leaf-checkpoint.js';
 import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
 import { activePieceStateFor } from './search.js';
 import { HORSE_DEST } from './search-lookup.js';
 
 function watches(code, from, blockers) {
-    const frame = createLeafCheckpoint();
+    frameWatches.fill(0, 90, 180);
     const squareCodes = new Uint8Array(91);
     squareCodes[from] = code;
     for (const sq of blockers) squareCodes[sq] = 7;
-    addLeafWatches(frame, { squareCodes, slotCodes: [code], slotToSquare: [from] }, 1);
-    return frame.watches;
+    addLeafWatches(1, { squareCodes, slotCodes: [code], slotToSquare: [from] }, 1);
+    return frameWatches.slice(90, 180);
 }
 
 test('blocked horses and elephants watch the blocker until their destinations open', () => {

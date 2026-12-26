@@ -44,13 +44,21 @@ export const configureSearch = ({
     ply = 0,
     exactRootLimit = 0
 } = {}) => {
-    searchProfile = !!profile;
-    collectSearchMetrics = !!metrics;
-    searchLmrMinDepth = lmrEnabled ? Math.max(2, lmrMinDepth | 0) : LMR_DISABLED_MIN_DEPTH;
-    searchLmrMinMove = Math.max(2, lmrMinMove | 0);
-    searchLmrMaxReduction = Math.max(1, lmrMaxReduction | 0);
-    searchNmpMinDepth = Math.max(2, nmpMinDepth | 0);
-    searchNmpReduction = Math.max(1, nmpReduction | 0);
+    // JSC 会把从未改写过的模块变量当作常量。值没变就不赋值，对弈时诊断分支和剪枝参数可直接折叠。
+    const nextProfile = !!profile;
+    if (searchProfile !== nextProfile) searchProfile = nextProfile;
+    const nextMetrics = !!metrics;
+    if (collectSearchMetrics !== nextMetrics) collectSearchMetrics = nextMetrics;
+    const nextLmrMinDepth = lmrEnabled ? Math.max(2, lmrMinDepth | 0) : LMR_DISABLED_MIN_DEPTH;
+    if (searchLmrMinDepth !== nextLmrMinDepth) searchLmrMinDepth = nextLmrMinDepth;
+    const nextLmrMinMove = Math.max(2, lmrMinMove | 0);
+    if (searchLmrMinMove !== nextLmrMinMove) searchLmrMinMove = nextLmrMinMove;
+    const nextLmrMaxReduction = Math.max(1, lmrMaxReduction | 0);
+    if (searchLmrMaxReduction !== nextLmrMaxReduction) searchLmrMaxReduction = nextLmrMaxReduction;
+    const nextNmpMinDepth = Math.max(2, nmpMinDepth | 0);
+    if (searchNmpMinDepth !== nextNmpMinDepth) searchNmpMinDepth = nextNmpMinDepth;
+    const nextNmpReduction = Math.max(1, nmpReduction | 0);
+    if (searchNmpReduction !== nextNmpReduction) searchNmpReduction = nextNmpReduction;
     searchIterativeDepthLimit = Math.max(1, iterativeDepthLimit | 0);
     searchContext.profile = searchProfile;
     searchContext.collectMetrics = collectSearchMetrics;

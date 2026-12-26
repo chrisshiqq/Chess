@@ -13,7 +13,7 @@ function withPinnedGuard(board, row, col, check) {
     const state = activePieceStateFor(board);
     const slot = state.squareToSlot[square(row, col)];
     assert.ok(slot >= 0);
-    assert.equal(collectPinnedGuardSlots(state, 1 << slot), 2 ** slot);
+    assert.equal(collectPinnedGuardSlots(1 << slot), 2 ** slot);
     check(slot);
   });
 }

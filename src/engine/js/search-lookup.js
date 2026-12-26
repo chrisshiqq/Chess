@@ -363,7 +363,7 @@ export const FILE_CANNON_CONTROL = SEARCH_FILE_LOOKUP.cannonControl;
 // 没有目标时指向 squareToSlot 的哨兵区。第 14 位起存 4 位机动数，18 位起存控制位图。
 function packLeafLines(lookup, step) {
     const size = lookup.mobility.length;
-    const words = new Uint32Array(size * 2);
+    const words = new Int32Array(size * 2);
     for (let cannon = 0; cannon <= 1; cannon++) {
         const high = cannon ? lookup.secondHigh : lookup.firstHigh;
         const low = cannon ? lookup.secondLow : lookup.firstLow;
@@ -434,7 +434,7 @@ export const LEAF_HORSE_PAIRS = SEARCH_HORSE_DEST_DATA.map(pair => {
 // 马和象分别存 LEAF_HORSE_PAIRS 和 LEAF_DEST 的首尾下标。象不能过河，不会控制对方九宫。
 // 将、士、兵最多四个落点，每字节存格号加一（零表示结束）和九宫标志。
 export const LEAF_PIECE_SQUARE = (() => {
-    const words = new Uint32Array(16 * REL_SQUARES);
+    const words = new Int32Array(16 * REL_SQUARES);
     for (const code of [3, 11]) {
         for (let sq = 0; sq < REL_SQUARES; sq++) {
             words[code * REL_SQUARES + sq] = SEARCH_HORSE_DEST_OFF[sq] | (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
@@ -473,7 +473,7 @@ export const LEAF_PIECE_SQUARE = (() => {
 const RAY_STRIDE = 1 << ROWS;
 const RAY_DIRECTION_MASK = 3 * RAY_STRIDE;
 const blockerPairs = new Uint16Array(4 * RAY_STRIDE);
-const rayDescriptors = new Uint32Array(REL_SQUARES * 16);
+const rayDescriptors = new Int32Array(REL_SQUARES * 16);
 for (let dir = 0; dir < 4; dir++) {
     const file = dir >= 2, high = !(dir & 1);
     const length = file ? ROWS : COLS, step = file ? COLS : 1;
