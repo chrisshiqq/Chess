@@ -73,13 +73,13 @@ test('staged move ordering preserves the opening search tree at depth six', () =
         openingBookEnabled: false, metrics: true, ttReuseScope: null
     });
     assert.equal(result.allMovesWithScores.length, 44);
-    assert.equal(result.bestMove, 2514);
-    assert.equal(result.bestMoveScore, -76);
-    // Golden counts from before splitting staged captures and quiets.
+    assert.equal(result.bestMove, 2452);
+    assert.equal(result.bestMoveScore, 37);
+    // Golden counts with side-aware threats and the crossed-soldier bonus.
     const perf = engine.snapshotPerfStats();
-    assert.equal(perf.alphaBetaCalls, 68646);
-    assert.equal(perf.legalMovesSearched, 86137);
-    assert.equal(perf.fastLeafEvalCount, 54115);
+    assert.equal(perf.alphaBetaCalls, 31507);
+    assert.equal(perf.legalMovesSearched, 41232);
+    assert.equal(perf.fastLeafEvalCount, 24603);
 });
 
 test('cannon evasions preserve screen moves, interpositions and search order', () => {
@@ -98,13 +98,13 @@ test('cannon evasions preserve screen moves, interpositions and search order', (
     const result = engine.play({
         board, turn: 'red', depth: 5, metrics: true, openingBookEnabled: false, ttReuseScope: null
     });
-    // Reference order and counts from the full-board evasion scan.
+    // Order from the full-board evasion scan. Counts depend on the evaluation.
     assert.deepEqual(result.allMovesWithScores.map(({ move }) => [move >>> 7, move & 127]), [
         [22, 58], [4, 5], [4, 3], [9, 13], [22, 23], [22, 21],
         [22, 20], [22, 19], [22, 18], [24, 31], [24, 13]
     ]);
     assert.equal(result.bestMoveScore, 1505);
-    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 3152);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 4397);
 });
 
 test('a horse leg block cannot resolve a simultaneous rook check', () => {
@@ -121,10 +121,10 @@ test('a horse leg block cannot resolve a simultaneous rook check', () => {
     }).allMovesWithScores.map(({ move }) => [move >>> 7, move & 127]);
 
     assert.deepEqual(search(), [[9, 14], [4, 5], [4, 13]]);
-    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 892);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 1182);
     board[4][4] = 8 + SEARCH_TYPE.chariot;
     assert.deepEqual(search(), [[4, 5]]);
-    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 1165);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 804);
 });
 
 test('a red root without its general still has no legal moves', () => {

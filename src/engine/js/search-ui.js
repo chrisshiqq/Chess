@@ -13,9 +13,12 @@ import {
     SOLDIER_DEST
 } from './search-lookup.js';
 import {
+    CHECK_BONUS,
     SEARCH_POSITION_VALUES,
     SIDE_BLACK,
     SIDE_RED,
+    THREAT_OWN_WORST_WEIGHT,
+    THREAT_WEIGHT,
     activePieceStateFor,
     activeSearchPieceState,
     calculateStaticExchangeScore,
@@ -82,7 +85,6 @@ const ELEPHANT_SQUARES = {
   black: new Set(['5,2', '5,6', '7,0', '7,4', '7,8', '9,2', '9,6'])
 };
 
-const CHECK_BONUS = 50;
 const MOBILITY_BASE = 1;
 const lowestSetBitIndex = (mask) => 31 - Math.clz32(mask & -mask);
 const setAttackBit = (bits, sq) => {
@@ -279,10 +281,11 @@ const fillCannonRelations = (squareCodes, info, pieceAtSq, relCtx) => {
         const dr = ORTH_DIRS[i][0], dc = ORTH_DIRS[i][1];
         let nr = r + dr, nc = c + dc;
         let screenFoundCount = 0;
-        while (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS && screenFoundCount < 2) {
+        while (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS) {
             const pCode = squareCodes[nr * 9 + nc];
             if (pCode) {
                 screenFoundCount++;
+                if (screenFoundCount === 3) break;
                 if (screenFoundCount === 2) {
                     const targetInfo = pieceAtSq[nr * 9 + nc];
                     if (targetInfo && targetInfo !== info) {
@@ -292,7 +295,6 @@ const fillCannonRelations = (squareCodes, info, pieceAtSq, relCtx) => {
                             relCtx.guardMask[nr * 9 + nc] |= bit;
                         }
                     }
-                    break;
                 }
             } else if (screenFoundCount === 0) {
                 mobilityValue += 1;
@@ -301,6 +303,9 @@ const fillCannonRelations = (squareCodes, info, pieceAtSq, relCtx) => {
                 relCtx.controlMask[sq] |= bit;
                 if (isRed) setAttackBit(relCtx.redAttack, sq);
                 else setAttackBit(relCtx.blackAttack, sq);
+            } else {
+                // 叶评估的九宫安全把第二、第三个阻挡之间的空格也算作受控。只计入安全分，不算控制关系。
+                setAttackBit(isRed ? relCtx.redAttack : relCtx.blackAttack, nr * 9 + nc);
             }
             nr += dr;
             nc += dc;
@@ -406,7 +411,7 @@ const calculatePieceRelations = (board, piecesInfo, boardInfo) => {
     applyPinnedGuardFilterToRelations(board, piecesInfo, boardInfo);
 };
 
-const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, board = null) => {
+const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo, board, gameStage) => {
     const squareCodes = board && activeSearchPieceState ? activeSearchPieceState.squareCodes : null;
     const collectUi = !!boardInfo;
     if (collectUi) {
@@ -415,7 +420,17 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
         boardInfo.canCapture = [];
     }
 
-    const checkBonus = CHECK_BONUS;
+    // 走棋方受攻最重的一子，以及记在哪个攻击者名下。
+    let ownWorst = 0;
+    let ownWorstAttacker = null;
+    // 威胁分记给攻击方。折扣与搜索的叶评估一致，单位 1/8，这里保留小数，不取整。
+    const addThreat = (target, attacker, loss) => {
+        attacker.threatValue += loss * THREAT_WEIGHT / 8;
+        if (target.pieceCode >>> 3 === currentPlayer && loss > ownWorst) {
+            ownWorst = loss;
+            ownWorstAttacker = attacker;
+        }
+    };
     const canCaptureSeen = collectUi ? new Set() : null;
     const attackMask = boardInfo.attackMask;
     const guardMask = boardInfo.guardMask;
@@ -441,12 +456,12 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
                     m ^= bit;
                 }
             }
-            firstAttacker.threatValue += checkBonus;
+            firstAttacker.threatValue += CHECK_BONUS;
             continue;
         }
 
         if (!hasGuard) {
-            firstAttacker.threatValue += attackedPiece.materialValue;
+            addThreat(attackedPiece, firstAttacker, attackedPiece.materialValue);
             if (collectUi) {
                 if ((firstAttacker.pieceCode < 8) === (currentPlayer === SIDE_RED)) {
                     let m = am >>> 0;
@@ -469,13 +484,18 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
                 attackedPiece.materialValue,
                 attackMask[sq] >>> 0,
                 guardMask[sq] >>> 0,
-                pieceState.squareCodes,
-                pieceState.materialValues
+                pieceState.slotCodes,
+                searchMaterialTable(gameStage)
             );
             if (sseScore > 0) {
-                firstAttacker.threatValue += sseScore >> 1;
+                addThreat(attackedPiece, firstAttacker, sseScore >> 1);
             }
         }
+    }
+
+    // 轮到走棋的一方通常能走开最要紧的那个，从一半再降到 1/8。
+    if (ownWorstAttacker) {
+        ownWorstAttacker.threatValue -= ownWorst * (THREAT_WEIGHT - THREAT_OWN_WORST_WEIGHT) / 8;
     }
 
     if (!board || !squareCodes) return;
@@ -497,14 +517,14 @@ const calculateTacticalValues = (piecesInfo, currentPlayer, boardInfo = null, bo
     }
 };
 
-const calculateDerivedValues = (board, piecesInfo, currentPlayer = null, boardInfo = null) => {
+const calculateDerivedValues = (board, piecesInfo, currentPlayer, boardInfo, gameStage) => {
     for (const info of piecesInfo) {
         info.threatValue = 0;
         info.safetyValue = 0;
     }
 
     calculatePieceRelations(board, piecesInfo, boardInfo);
-    calculateTacticalValues(piecesInfo, currentPlayer, boardInfo, board);
+    calculateTacticalValues(piecesInfo, currentPlayer, boardInfo, board, gameStage);
 
     if (currentPlayer != null) {
         const inCheck = currentPlayer === SIDE_RED ? !!boardInfo.redIsInCheck : !!boardInfo.blackIsInCheck;
@@ -558,7 +578,7 @@ export const evaluateBoard = (board, currentPlayer = null, gameStage = 'mid') =>
 
         const boardInfo = createRelationBoardInfo();
         calculateDerivedValues(
-            board, piecesInfo, currentPlayer == null ? null : colorToSide(currentPlayer), boardInfo
+            board, piecesInfo, currentPlayer == null ? null : colorToSide(currentPlayer), boardInfo, gameStage
         );
 
         let redThreat = 0, redSafety = 0, redMobility = 0;
@@ -625,7 +645,7 @@ export const evaluatePiece = (board, currentPlayer = null, gameStage = 'mid') =>
         const boardInfo = createRelationBoardInfo();
         calculatePieceRelations(board, piecesInfo, boardInfo);
         calculateTacticalValues(
-            piecesInfo, currentPlayer == null ? null : colorToSide(currentPlayer), boardInfo, board
+            piecesInfo, currentPlayer == null ? null : colorToSide(currentPlayer), boardInfo, board, gameStage
         );
         return {
             piecesInfo,

@@ -58,10 +58,10 @@ test('grouped horse evaluation preserves the search with edge horses and palace 
     const result = engine.play({
         board, turn: 'red', depth: 5, openingBookEnabled: false, metrics: true, ttReuseScope: null
     });
-    // Reference results from the per-destination horse evaluator.
+    // Reference results with side-aware threats and the crossed-soldier bonus.
     assert.equal(result.bestMove, (61 << 7) | 78);
-    assert.equal(result.bestMoveScore, 297);
-    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 3595);
+    assert.equal(result.bestMoveScore, 262);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 3264);
 });
 
 test('cannons watch beyond the second blocker only up to the enemy palace edge or third blocker', () => {
@@ -105,9 +105,9 @@ test('leaf color and general masks follow the root after switching boards', () =
         }
         assert.equal(root.redSlots, reds);
         assert.equal(root.generalSlotMask, generals);
-        // Reference results with separate enemy and guard tables, including slot 31.
+        // Reference results with side-aware threats, including slot 31.
         assert.deepEqual([result.bestMove, result.bestMoveScore, engine.snapshotPerfStats().alphaBetaCalls],
-            board === sparse ? [7993, 100002, 432] : [2469, 728, 2853]);
+            board === sparse ? [7993, 100002, 432] : [2454, 17, 2707]);
     }
 });
 
@@ -120,11 +120,11 @@ test('black recapture preserves the search tree and delta pruning after a cannon
         board, turn: 'black', ply: 1, depth: 5,
         openingBookEnabled: false, metrics: true, ttReuseScope: null
     });
-    // Reference search before transferring attack and guard masks on captures.
+    // Reference search with side-aware threats and the crossed-soldier bonus.
     assert.equal(result.bestMove, (81 << 7) | 82);
-    assert.equal(result.bestMoveScore, 146);
+    assert.equal(result.bestMoveScore, 38);
     const perf = engine.snapshotPerfStats();
-    assert.equal(perf.legalMovesSearched, 11418);
-    assert.equal(perf.quiescenceDeltaLayers, 945);
-    assert.equal(perf.quiescenceDeltaPruned, 262);
+    assert.equal(perf.legalMovesSearched, 12315);
+    assert.equal(perf.quiescenceDeltaLayers, 177);
+    assert.equal(perf.quiescenceDeltaPruned, 440);
 });

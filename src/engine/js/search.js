@@ -83,6 +83,12 @@ const encodeMove = (from, to) => ((from.r * COLS + from.c) << 7) | (to.r * COLS 
 
 // 将军：仅作小额先手加分，禁止按将/帅材料值(10000)计入威胁/SEE
 const CHECK_BONUS = 50;
+const CROSSED_SOLDIER_BONUS = 60;
+
+// 威胁分的折扣，单位 1/8。受攻的子不等于丢子，双方都只按一半计。轮到走棋的一方
+// 通常能走开最要紧的那个，再降到 1/8。对局验证比全额计分强得多。
+const THREAT_WEIGHT = 4;
+const THREAT_OWN_WORST_WEIGHT = 1;
 
 // 行棋方：入口把 'red'/'black' 转成整数，热路径只比 0/1。
 const SIDE_RED = 0;
@@ -116,7 +122,10 @@ const SEARCH_POSITION_VALUES = Array.from({ length: 16 }, () => new Int16Array(9
         const values = SEARCH_POSITION_VALUES[pieceCode];
         for (let sq = 0; sq < 90; sq++) {
             const r = (sq / 9) | 0;
-            values[sq] = table[isRed ? 9 - r : r][sq % 9] || 0;
+            const advance = isRed ? r : 9 - r;
+            // 子力表里兵过不过河都一样。过河且未到底线的兵能横走，在位置分里补上差价。
+            const crossed = (pieceCode & 7) === 7 && advance >= 5 && advance < 9 ? CROSSED_SOLDIER_BONUS : 0;
+            values[sq] = (table[isRed ? 9 - r : r][sq % 9] || 0) + crossed;
         }
     }
 })();
@@ -216,6 +225,7 @@ const searchState = {
     slotCodes: new Uint8Array(32),
     slotMaterial: new Int16Array(32),
     signedMaterial: new Int16Array(32),
+    // 红方视角的带符号威胁值：受攻的是红子为负，黑子为正。
     unguardedThreat: new Int16Array(32),
     singleThreat: new Int16Array(32 * 32),
     slotToSquare: new Uint8Array(32),
@@ -288,8 +298,7 @@ const loadSearchPieceState = (board, gameStage = 'mid') => {
             // 槽位的颜色、兵种、子力在一次搜索里不变：这里存好，热路径按槽位直接取。
             slotMaterial[slot] = materialValue;
             state.signedMaterial[slot] = code < 8 ? materialValue : -materialValue;
-            const unguarded = pieceType === 1 ? CHECK_BONUS : materialValue;
-            state.unguardedThreat[slot] = code < 8 ? -unguarded : unguarded;
+            state.unguardedThreat[slot] = code < 8 ? -materialValue : materialValue;
             const positionValue = SEARCH_POSITION_VALUES[code][sq];
             if (code < 8) {
                 if (pieceType === 1) redGeneralSq = sq;
@@ -1771,7 +1780,8 @@ const multiAttackThreat = (target, attacks, guards, unguarded) => {
     return unguarded < 0 ? -(score >> 1) : score >> 1;
 };
 
-const calculateIncrementalLeafRelations = (aliveMask) => {
+// 返回红方视角的威胁净分。evalSide 是轮到走棋的一方。
+const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     const pieceState = searchState;
     const relationStart = searchProfile ? performance.now() : 0;
     let tacticalMs = 0;
@@ -1794,7 +1804,11 @@ const calculateIncrementalLeafRelations = (aliveMask) => {
     }
     let targets = 0;
     const unguardedThreat = pieceState.unguardedThreat;
-    let knownThreat = 0;
+    let checkThreat = 0;
+    // 红方视角的净威胁，以及走棋方受攻最重的一项。红方走时 flip 为 -1，威胁值取反后己方损失为正，
+    // 对方受攻的项为负，不会影响最大值。
+    let netThreat = 0, ownWorst = 0;
+    const flip = evalSide - 1;
     // 转移关系的棋子仍在 keep 中，须排除它们原先攻击的已被吃目标。
     const generals = pieceState.generalSlotMask;
     let candidates = scratchLeafAttackedTargetMask | (frameAttackedTargets[frame] & aliveMask);
@@ -1811,19 +1825,29 @@ const calculateIncrementalLeafRelations = (aliveMask) => {
         targets |= bit;
         // 攻守来源按颜色互斥。将帅自身不记保护，但仍可保护其他棋子。
         const guards = related ^ attacks;
-        if (!guards || (generals & bit)) {
-            knownThreat += unguardedThreat[slot];
+        if (generals & bit) {
+            checkThreat += (redSlots & bit) !== 0 ? -CHECK_BONUS : CHECK_BONUS;
+            continue;
+        }
+        if (!guards) {
+            const threat = unguardedThreat[slot];
+            netThreat += threat;
+            ownWorst = Math.max(ownWorst, (threat ^ flip) - flip);
             continue;
         }
         // 单攻的交换分与守子价值无关。多攻才需要收齐守子并比较出子顺序。
         if ((attacks & (attacks - 1)) === 0) {
-            knownThreat += hasLegalLeafGuard(slot, guards)
+            const threat = hasLegalLeafGuard(slot, guards)
                 ? pieceState.singleThreat[(slot << 5) | (31 - Math.clz32(attacks))]
                 : unguardedThreat[slot];
+            netThreat += threat;
+            ownWorst = Math.max(ownWorst, (threat ^ flip) - flip);
             continue;
         }
         const tacticalStart = searchProfile ? performance.now() : 0;
-        knownThreat += multiAttackThreat(slot, attacks, guards, unguardedThreat[slot]);
+        const threat = multiAttackThreat(slot, attacks, guards, unguardedThreat[slot]);
+        netThreat += threat;
+        ownWorst = Math.max(ownWorst, (threat ^ flip) - flip);
         if (searchProfile) tacticalMs += performance.now() - tacticalStart;
     }
     scratchLeafAttackedTargetMask = targets;
@@ -1852,7 +1876,13 @@ const calculateIncrementalLeafRelations = (aliveMask) => {
         perfStats.leafRelationsMs += performance.now() - relationStart - tacticalMs;
     }
     leafRelationScratchFresh = true;
-    return knownThreat;
+    // 换算视角一律用 0 - x，不用 -x：x 为 0 时 -x 得到 -0，JSC 会把整条评估链退化成浮点，d12 慢约 6%。
+    // 先换成走棋方视角再取整，保证红黑对称。
+    const sideThreat = (
+        (evalSide === SIDE_RED ? netThreat : 0 - netThreat) * THREAT_WEIGHT +
+        ownWorst * (THREAT_WEIGHT - THREAT_OWN_WORST_WEIGHT)
+    ) >> 3;
+    return checkThreat + (evalSide === SIDE_RED ? sideThreat : 0 - sideThreat);
 };
 
 // SEE 排序复用缓冲，降低叶评估 GC
@@ -2510,10 +2540,10 @@ for (let side = 0; side < 2; side++) {
 }
 
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 searchState 已载入当前局面）
-const evaluateLeaf = () => {
+const evaluateLeaf = (evalSide) => {
     const pieceState = searchState;
     const __t0 = searchProfile ? performance.now() : 0;
-    const netThreat = calculateIncrementalLeafRelations(pieceState.alive);
+    const netThreat = calculateIncrementalLeafRelations(pieceState.alive, evalSide);
     const blackPalaceAttack = scratchLeafPalaceAttack[1];
     const redPalaceAttack = scratchLeafPalaceAttack[0];
 
@@ -2554,13 +2584,15 @@ const evaluateLeaf = () => {
     } else if (collectSearchMetrics) {
         perfStats.fastLeafEvalCount++;
     }
-    return activeSearchInitiator === SIDE_RED ? netTotal : -netTotal;
+    return activeSearchInitiator === SIDE_RED ? netTotal : 0 - netTotal;
 };
 
 // 搜索用净分：完整形势评估（关系/威胁/安全/机动），仅跳过终局着法枚举；带 Zobrist 缓存
-const staticSearchEval = (boardHash) => {
+// 威胁分与轮到谁走有关，缓存键须区分行棋方。
+const EVAL_BLACK_KEY = 0x5bd1e995;
+const staticSearchEval = (boardHash, evalSide) => {
     const state = searchState;
-    const cacheKey = boardHash ^ activeEvalKey;
+    const cacheKey = boardHash ^ activeEvalKey ^ (-evalSide & EVAL_BLACK_KEY);
     const verificationKey = state.evalVerificationHash;
     const combinedKey = cacheKey ^ verificationKey;
     const cacheSlot = (cacheKey >>> 0) & EVAL_CACHE_MASK;
@@ -2571,7 +2603,7 @@ const staticSearchEval = (boardHash) => {
         return evalCacheValues[cacheSlot];
     }
     if (collectSearchMetrics) perfStats.staticEvalCacheMisses++;
-    const net = evaluateLeaf();
+    const net = evaluateLeaf(evalSide);
     evalCacheGenerations[cacheSlot] = evalCacheGeneration;
     evalCacheKeys[cacheSlot] = combinedKey;
     evalCacheValues[cacheSlot] = net;
@@ -2685,7 +2717,7 @@ const quiescence = (
     // 未被将时只估分一次，达到边界就不进入走子循环。被将时没有静态截断。
     let standPat = 0;
     if (!knownInCheck) {
-        standPat = staticSearchEval(boardHash);
+        standPat = staticSearchEval(boardHash, currentPlayer);
         if (maximizing ? standPat >= beta : standPat <= alpha) return standPat;
     }
     return continueQuiescence(
@@ -2839,7 +2871,7 @@ const continueQuiescence = (
         // 下一层已到静搜终点且未被将时，递归入口只会静态评估后返回。
         // 被将仍须递归搜索全部解将。
         const value = qsDepth <= 1 && !childInCheck
-            ? staticSearchEval(nextHash)
+            ? staticSearchEval(nextHash, nextPlayer)
             : quiescence(
                 alpha, beta, nextPlayer, qsDepth - 1,
                 nextHash, qsPly + 1, childInCheck
@@ -3647,9 +3679,12 @@ const getBestMove = (board, turn, depth, ply, exactRootScores = false, excludedR
 };
 
 export {
+  CHECK_BONUS,
   SEARCH_POSITION_VALUES,
   SIDE_BLACK,
   SIDE_RED,
+  THREAT_OWN_WORST_WEIGHT,
+  THREAT_WEIGHT,
   activePieceStateFor,
   activeSearchPieceState,
   calculateStaticExchangeScore,
