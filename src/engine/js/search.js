@@ -38,7 +38,6 @@ import {
 import {
     LEAF_EMPTY_FRAME,
     LEAF_PLY_LIMIT,
-    LEAF_SCRATCH_FRAME,
     addLeafWatches,
     frameAlive,
     frameAttackedTargets,
@@ -1491,6 +1490,172 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
     scratchLeafAttackedTargetMask = attackedTargetMask;
 };
 
+// 叶评估专用：与 buildLeafContributions 的计算完全相同，但只求合计，不写逐子的机动力和九宫控制。
+// 那份数据只有检查点会读。改动其中一个时，另一个必须同步。
+const sumLeafContributions = (sourceMask, baseFrame) => {
+    const baseSlots = baseFrame * 32;
+    const pieceState = searchState;
+    const squareCodes = pieceState.squareCodes;
+    const squareToSlot = pieceState.squareToSlot;
+    const slotCodes = pieceState.slotCodes;
+    const slotToSquare = pieceState.slotToSquare;
+    const rowOccupancy = pieceState.rowOccupancy;
+    const colOccupancy = pieceState.colOccupancy;
+    const relations = scratchSourceBuffer;
+    const attacks = pieceState.attackBits;
+    // 每次清零 32 个来源掩码。两端的哨兵从不参与结算。
+    const pairs = scratchLeafRelationPairs;
+    pairs[0] = 0; pairs[1] = 0; pairs[2] = 0; pairs[3] = 0;
+    pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
+    pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
+    pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
+    let redMobility = 0;
+    let blackMobility = 0;
+    let redPalace = 0;
+    let blackPalace = 0;
+    let attackedTargetMask = 0;
+
+    // 车炮的行列索引基址已按起点存好，低位留给对应行列的占位掩码。
+    let sliders = sourceMask & pieceState.sliderMask;
+    sourceMask ^= sliders;
+    while (sliders) {
+        const slot = 31 - Math.clz32(sliders);
+        const bit = 1 << slot;
+        sliders ^= bit;
+        const fromSq = slotToSquare[slot];
+        const pieceCode = slotCodes[slot];
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        const lineBase = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
+        const r = lineBase & 15, c = (lineBase >>> 4) & 15;
+        const rankLine = RANK_LINES[(lineBase & 0xfe00) | rowOccupancy[r]];
+        const fileLine = FILE_LINES[(lineBase >>> 16) | colOccupancy[c]];
+        const mobilityValue = ((rankLine >>> 14) & 15) + ((fileLine >>> 14) & 15);
+        const t0 = squareToSlot[r * COLS + (rankLine & 127)];
+        const t1 = squareToSlot[r * COLS + ((rankLine >>> 7) & 127)];
+        const t2 = squareToSlot[c + (fileLine & 127)];
+        const t3 = squareToSlot[c + ((fileLine >>> 7) & 127)];
+        relations[2 + t0] |= bit;
+        relations[2 + t1] |= bit;
+        relations[2 + t2] |= bit;
+        relations[2 + t3] |= bit;
+        attackedTargetMask |= attacks[side + t0] | attacks[side + t1] | attacks[side + t2] | attacks[side + t3];
+        // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
+        const fileBits = (fileLine >>> (25 - color * 7)) & 7;
+        const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
+            LEAF_FILE_PALACE[(color * COLS + c) * 8 + fileBits];
+        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    // sourceMask 已排除被吃的子。每条马腿只查一次，边线可能只有一个落点。
+    let horses = sourceMask & pieceState.typeSlots[SEARCH_TYPE.horse];
+    sourceMask ^= horses;
+    while (horses) {
+        const slot = 31 - Math.clz32(horses);
+        const bit = 1 << slot;
+        horses ^= bit;
+        const fromSq = slotToSquare[slot];
+        const pieceCode = slotCodes[slot];
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let palace = 0, mobilityValue = 0;
+        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
+        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+            const pair = LEAF_HORSE_PAIRS[i];
+            if (squareCodes[pair & 127]) continue;
+            const d0 = (pair >>> 7) & 127;
+            const t0 = squareToSlot[d0];
+            const empty0 = t0 >>> 31;
+            mobilityValue += empty0;
+            palace |= (empty0 & (pair >>> (21 + color))) << (d0 & 31);
+            relations[2 + t0] |= bit;
+            attackedTargetMask |= attacks[side + t0];
+
+            // 边线缺少第二个落点时，127 指向无目标哨兵，不计机动力或攻防。
+            const d1 = (pair >>> 14) & 127;
+            const t1 = squareToSlot[d1];
+            const empty1 = t1 >>> 31;
+            mobilityValue += empty1;
+            palace |= (empty1 & (pair >>> (23 + color))) << (d1 & 31);
+            relations[2 + t1] |= bit;
+            attackedTargetMask |= attacks[side + t1];
+        }
+        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    // 象眼与落点同时查表。象不过河，九宫贡献恒为零。
+    let elephants = sourceMask & pieceState.typeSlots[SEARCH_TYPE.elephant];
+    sourceMask ^= elephants;
+    while (elephants) {
+        const slot = 31 - Math.clz32(elephants);
+        const bit = 1 << slot;
+        elephants ^= bit;
+        const pieceCode = slotCodes[slot];
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + slotToSquare[slot]];
+        let mobilityValue = 0;
+        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+            const packed = LEAF_DEST[i];
+            if (squareCodes[packed >>> 7]) continue;
+            const target = squareToSlot[packed & 127];
+            mobilityValue += target >>> 31;
+            relations[2 + target] |= bit;
+            attackedTargetMask |= attacks[side + target];
+        }
+        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
+        if (color === 0) redMobility += mobilityDelta;
+        else blackMobility += mobilityDelta;
+    }
+    while (sourceMask) {
+        const slot = 31 - Math.clz32(sourceMask);
+        const bit = 1 << slot;
+        sourceMask ^= bit;
+        const fromSq = slotToSquare[slot];
+        const pieceCode = slotCodes[slot];
+        const color = pieceCode >>> 3;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let palace = 0;
+        let mobilityValue = 0;
+        let word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
+        while (word) {
+            const sq = (word & 127) - 1;
+            const target = squareToSlot[sq];
+            const empty = target >>> 31;
+            mobilityValue += empty;
+            palace |= (empty & (word >>> 7)) << (sq & 31);
+            relations[2 + target] |= bit;
+            attackedTargetMask |= attacks[side + target];
+            word >>>= 8;
+        }
+        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    scratchLeafPalaceAttack[0] = redPalace;
+    scratchLeafPalaceAttack[1] = blackPalace;
+    scratchLeafTotals[2] = redMobility;
+    scratchLeafTotals[5] = blackMobility;
+    scratchLeafAttackedTargetMask = attackedTargetMask;
+};
+
 // 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = () => {
     const state = searchState;
@@ -1618,7 +1783,7 @@ const calculateIncrementalLeafRelations = (aliveMask) => {
     // 转移来源是存活脏子的子集，这些子仍保留其余关系。
     const sources = tracked ? (leafDirtySlots[leafPly] & aliveMask) ^ transfer : aliveMask;
     const keep = aliveMask ^ sources;
-    buildLeafContributions(sources, frame, LEAF_SCRATCH_FRAME);
+    sumLeafContributions(sources, frame);
     if (transfer) {
         // 落点仍被占，将关系转给新目标。攻守和牵制均在合并后按当前局面判断。
         const mover = pieceState.squareToSlot[leafTransferTarget[leafPly]];

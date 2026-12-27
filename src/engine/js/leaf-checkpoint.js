@@ -6,9 +6,7 @@ import { HORSE_NO_DEST, LEAF_DEST, LEAF_OFF, SEARCH_HORSE_DEST_DATA, SEARCH_HORS
 export const LEAF_PLY_LIMIT = 64;
 // 恒为零的帧：递归超出检查点栈时从这里开始，所有活子都重算。
 export const LEAF_EMPTY_FRAME = LEAF_PLY_LIMIT;
-// 叶评估写出的逐子贡献无需保留，统一写进这一帧，省去是否保存的判断。
-export const LEAF_SCRATCH_FRAME = LEAF_PLY_LIMIT + 1;
-const FRAME_COUNT = LEAF_PLY_LIMIT + 2;
+const FRAME_COUNT = LEAF_PLY_LIMIT + 1;
 // 按 帧号 * REL_SQUARES + 格 索引。
 export const frameWatches = new Int32Array(FRAME_COUNT * REL_SQUARES);
 // 以下三张按 帧号 * 32 + 槽 索引。同一目标的攻守来源按颜色互斥，合并后再区分。
