@@ -68,18 +68,25 @@ test('capture and quiet probes restore the parent position for both colors', () 
 
 test('staged move ordering preserves the opening search tree at depth six', () => {
     const engine = createSearchEngine();
-    const result = engine.play({
+    const options = {
         board: createInitialSearchBoard(), turn: 'red', depth: 6,
         openingBookEnabled: false, metrics: true, ttReuseScope: null
-    });
-    assert.equal(result.allMovesWithScores.length, 44);
-    assert.equal(result.bestMove, 2452);
-    assert.equal(result.bestMoveScore, 37);
-    // Golden counts with side-aware threats and the crossed-soldier bonus.
-    const perf = engine.snapshotPerfStats();
-    assert.equal(perf.alphaBetaCalls, 31507);
-    assert.equal(perf.legalMovesSearched, 41232);
-    assert.equal(perf.fastLeafEvalCount, 24603);
+    };
+    // A second search on the same engine must start with an empty evaluation cache.
+    for (let run = 0; run < 2; run++) {
+        const result = engine.play(options);
+        assert.equal(result.allMovesWithScores.length, 44);
+        assert.equal(result.bestMove, 2452);
+        assert.equal(result.bestMoveScore, 37);
+        const perf = engine.snapshotPerfStats();
+        assert.equal(perf.alphaBetaCalls, 31507);
+        assert.equal(perf.legalMovesSearched, 41232);
+        assert.equal(perf.fastLeafEvalCount, 24603);
+        assert.equal(perf.staticEvalCacheHits, 6482);
+        assert.equal(perf.staticEvalCacheMisses, 24603);
+        assert.equal(perf.quiescenceDeltaLayers, 390);
+        assert.equal(perf.quiescenceDeltaPruned, 118);
+    }
 });
 
 test('cannon evasions preserve screen moves, interpositions and search order', () => {
