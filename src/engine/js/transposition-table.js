@@ -34,6 +34,7 @@ export class TranspositionTable {
         this.size = n;
         this.mask = n - 1;
         this.generation = 1;
+        this.firstGeneration = 1;
         this.retainedGenerations = 0;
         this.reuseScope = null;
         this.lastSearchPly = null;
@@ -67,6 +68,7 @@ export class TranspositionTable {
         this.size = n;
         this.mask = n - 1;
         this.generation = 1;
+        this.firstGeneration = 1;
         this.retainedGenerations = 0;
         this.reuseScope = null;
         this.lastSearchPly = null;
@@ -177,13 +179,15 @@ export class TranspositionTable {
             this.data.fill(0);
             this.occupiedApprox = 0;
         }
-        this.retainedGenerations = canRetain ? Math.max(1, maxAge | 0) : 0;
+        // Even a large maxAge must not reach across a reset or change of scope.
+        if (!canRetain || this.generation === 1) this.firstGeneration = this.generation;
+        this.retainedGenerations = Math.min(this.generation - this.firstGeneration, Math.max(1, maxAge | 0));
         this.reuseScope = reuseScope;
         this.lastSearchPly = searchPly;
         if (!canRetain) this.occupiedApprox = 0;
         if (collectSearchMetrics) {
             this.stats.clears++;
-            if (canRetain) {
+            if (this.retainedGenerations > 0) {
                 this.stats.retainedSearches++;
                 this.stats.retainedEntriesAtStart = Math.min(this.occupiedApprox, this.size);
             }

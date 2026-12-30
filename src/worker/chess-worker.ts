@@ -36,6 +36,7 @@ import {
 } from '../engine/js/search-ui.js';
 
 import { createSearchEngine } from '../engine/core/search-engine.js';
+import { createInitialSearchBoard } from '../engine/js/piece-code.js';
 import { searchContext } from '../engine/core/search-config.js';
 import { VALUE_WEIGHTS, setValueWeights } from '../engine/core/evaluation-config.js';
 import { logPerfStats, openingBook, snapshotPerfStats } from '../engine/js/search.js';
@@ -110,6 +111,24 @@ export const handleWorkerRequest = (request: WorkerRequest, emit: Emit): void =>
     const { type, payload } = request;
 
     switch (type) {
+      case 'WARMUP': {
+        // No game id, progress, book move or SEARCH_COMPLETE for a lobby search.
+        try {
+          searchEngine.play({
+            board: createInitialSearchBoard(), turn: 'red', depth: 8, ply: 0,
+            openingBookEnabled: false, ttReuseScope: null
+          });
+        } finally {
+          searchEngine.resetGame();
+        }
+        emit({ type: 'WARMUP_COMPLETE' });
+        return;
+      }
+
+      case 'RESET_GAME':
+        searchEngine.resetGame();
+        return;
+
       case 'SEARCH': {
         const board = payload.board;
         emit({

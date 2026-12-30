@@ -30,6 +30,7 @@ export interface SearchOptions {
 }
 
 export type WorkerRequest =
+  | { type: 'WARMUP' | 'RESET_GAME'; payload?: never }
   | { type: 'SEARCH'; payload: SearchOptions }
   | { type: 'getValidMoves'; payload: { board: WireBoard; pos: Position; requestId: string } }
   | { type: 'getPieceRelations'; payload: { board: WireBoard; pos: Position; requestId: string } }
@@ -87,6 +88,7 @@ export interface SearchProgressPayload {
 }
 
 export type WorkerResponse =
+  | { type: 'WARMUP_COMPLETE' }
   | { type: 'SEARCH_STARTED'; payload: { gameId: number; turn: Color; depth: number; ply: number } }
   | { type: 'SEARCH_PROGRESS'; payload: SearchProgressPayload }
   | { type: 'SEARCH_COMPLETE'; payload: SearchCompletePayload }

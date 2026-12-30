@@ -7,6 +7,7 @@ import {
     getAnalysisMove,
     getPlayMove,
     openingBook,
+    resetGameSearchState,
     snapshotPerfStats
 } from '../js/search.js';
 
@@ -21,6 +22,11 @@ const finishEngineSearch = () => {
 };
 
 export const createSearchEngine = ({ progress = noopSearchProgress } = {}) => ({
+    resetGame() {
+        configureEngine({}, noopSearchProgress);
+        resetGameSearchState();
+    },
+
     search(mode, options) {
         return mode === 'analysis'
             ? this.analysis(options)

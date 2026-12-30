@@ -81,10 +81,7 @@ export class OpeningBook {
      * @returns Move from book, or null if position not in book
      */
     getBookMoveFromState(state, ply) {
-        if (!this.enabled || ply >= this.maxPly) {
-            console.log('Opening book disabled or past max ply', { enabled: this.enabled, maxPly: this.maxPly, ply: ply });
-            return null;
-        }
+        if (!this.enabled || ply >= this.maxPly) return null;
         let hash = this.hasher.hashFromSquareCodes(state.squareCodes);
         let entry = this.book.get(hash);
         let mirroredMove = false;

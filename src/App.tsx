@@ -18,6 +18,7 @@ import {
     type PositionHistoryEntry
 } from './domain/repetition';
 import ChessWorker from '@chess-worker';
+import { GameWorkerSession } from './worker/game-worker-session';
 import { Board, Color, Position, Move, PieceType, Piece, GameStatusResult, CompactBoard } from './domain/types';
 import { decodeAnalysisMoves, decodeBoard, decodeMove, decodeMoves, previewMove } from './engine/codec';
 import { encodeBoardToSearchCodes } from './engine/js/piece-code.js';
@@ -406,7 +407,7 @@ const App: React.FC = () => {
     const onlineInfoRef = useRef<OnlineSessionInfo | null>(null);
     const executeMoveRef = useRef<(move: Move, moveTurn?: Color) => Promise<boolean>>(async () => false);
     const onNetMessageRef = useRef<(msg: NetMessage) => void>(() => {});
-    const resetGameStateRef = useRef<() => void>(() => {});
+    const resetGameStateRef = useRef<(returningToLobby?: boolean) => void>(() => {});
     const boardSnapshotRef = useRef<Board>(createInitialBoard());
     const moveHistorySnapshotRef = useRef<Move[]>([]);
 
@@ -551,7 +552,6 @@ const App: React.FC = () => {
     const aiSearchListenerRef = useRef<((e: MessageEvent) => void) | null>(null);
     const aiSearchCleanupRef = useRef<(() => void) | null>(null);
     const aiSearchAbortRef = useRef<{ gameId: number; aborted: boolean } | null>(null);
-    const analysisSearchActiveRef = useRef(false);
 
     const [playDepth, setPlayDepth] = useState<number>(10);
     const [analysisDepth, setAnalysisDepth] = useState<number>(10);
@@ -650,7 +650,10 @@ const App: React.FC = () => {
     useEffect(() => { onlineInfoRef.current = onlineInfo; }, [onlineInfo]);
 
     // Worker Ref
-    const workerRef = useRef<Worker | null>(null);
+    const [workerRef] = useState(() => new GameWorkerSession());
+    // A retained worker can still answer RPCs posted by the previous game.
+    const gameEpoch = workerRef.epoch;
+    const isCurrentGame = () => gameEpoch === workerRef.epoch;
     const valueWeightsRef = useRef(valueWeights);
     valueWeightsRef.current = valueWeights;
     const customOpeningLinesRef = useRef<string[]>([]);
@@ -758,8 +761,7 @@ const App: React.FC = () => {
 
 
 
-    const terminateWorker = useRef(() => {
-        // Termination must also release every main-thread reference to the old worker.
+    const detachGameListeners = useRef(() => {
         if (aiSearchListenerRef.current && workerRef.current) {
             workerRef.current.removeEventListener('message', aiSearchListenerRef.current);
         }
@@ -772,22 +774,22 @@ const App: React.FC = () => {
         }
         aiSearchProgressPendingRef.current = null;
 
-        const previousWorker = workerRef.current;
-        workerRef.current = null;
-        previousWorker?.terminate();
+        aiSearchProgressLastFlushRef.current = 0;
+        aiSearchAbortRef.current = null;
     }).current;
 
-    const ensureWorker = useRef(() => {
+    const ensureWorker = useRef((warmup = false) => {
         if (workerRef.current) return workerRef.current;
         try {
             const worker = new ChessWorker();
-            workerRef.current = worker;
             console.log('✅ Worker loaded successfully (inline module worker)');
 
             worker.postMessage({
                 type: 'setValueWeights',
                 payload: valueWeightsRef.current
             });
+
+            workerRef.attach(worker, warmup);
 
             import('./openingBookData').then(({ openingBookData }) => {
                 if (workerRef.current !== worker) return;
@@ -818,16 +820,13 @@ const App: React.FC = () => {
         }
     }).current;
 
-    const recreateWorker = useRef(() => {
-        terminateWorker();
-        return ensureWorker();
-    }).current;
-
-    // The lobby does not need the 64 MiB TT and 17 MiB eval cache. Keep the
-    // worker absent until a game starts, and release it when App unmounts.
     useEffect(() => {
-        return terminateWorker;
-    }, [terminateWorker]);
+        ensureWorker(true);
+        return () => {
+            detachGameListeners();
+            workerRef.dispose();
+        };
+    }, [ensureWorker, detachGameListeners, workerRef]);
 
     // 发送权重到worker
     const sendWeightsToWorker = useCallback(() => {
@@ -1230,7 +1229,7 @@ const App: React.FC = () => {
         // 设置重复警告
         if (warningMessage) {
             setRepetitionWarning(warningMessage);
-            setTimeout(() => setRepetitionWarning(null), 5000);
+            setTimeout(() => { if (isCurrentGame()) setRepetitionWarning(null); }, 5000);
         }
     };
 
@@ -1426,26 +1425,18 @@ const App: React.FC = () => {
                 typeof move.from.r === 'number' && typeof move.from.c === 'number' &&
                 typeof move.to.r === 'number' && typeof move.to.c === 'number');
 
-        const postSearch = (): boolean => {
-            const worker = workerRef.current;
-            if (!worker) return false;
-            worker.postMessage({
-                type: 'SEARCH',
-                payload: {
-                    board: encodeBoardToSearchCodes(currentBoard),
-                    turn: currentTurn,
-                    depth: searchDepth,
-                    randomness,
-                    ply,
-                    gameId: capturedGameId,
-                    openingBookEnabled,
-                    lmrEnabled,
-                    exactRootScores: false,
-                    excludedRootMoves: [...excludedRootMoves]
-                }
-            });
-            return true;
-        };
+        const postSearch = () => workerRef.search({
+            board: encodeBoardToSearchCodes(currentBoard),
+            turn: currentTurn,
+            depth: searchDepth,
+            randomness,
+            ply,
+            gameId: capturedGameId,
+            openingBookEnabled,
+            lmrEnabled,
+            exactRootScores: false,
+            excludedRootMoves: [...excludedRootMoves]
+        });
 
         const detachSearchListener = (listener: (e: MessageEvent) => void): boolean => {
             const stillListening = aiSearchListenerRef.current === listener;
@@ -1489,19 +1480,17 @@ const App: React.FC = () => {
                 return;
             }
             if (type === 'SEARCH_COMPLETE') {
-                console.info('[AI] SEARCH_COMPLETE', {
-                    gameId: payload?.gameId,
-                    expect: capturedGameId,
-                    thinkingTime: payload?.thinkingTime,
-                    completedDepth: payload?.completedDepth,
-                    best: payload?.bestMove
-                });
-                // COMPLETE 前同步 flush；最后一层 PROGRESS 几乎总是还在 pending
-                const prevDbg = flushAiSearchProgress();
+                if (payload?.gameId === capturedGameId) {
+                    console.info('[AI] SEARCH_COMPLETE', {
+                        gameId: payload?.gameId,
+                        expect: capturedGameId,
+                        thinkingTime: payload?.thinkingTime,
+                        completedDepth: payload?.completedDepth,
+                        best: payload?.bestMove
+                    });
+                    // COMPLETE 前同步 flush；最后一层 PROGRESS 几乎总是还在 pending
+                    const prevDbg = flushAiSearchProgress();
 
-                if (searchToken.aborted) return;
-                
-                if (payload.gameId === capturedGameId) {
                     {
                         const bestPreview = previewMove(payload.bestMove) || prevDbg.bestPreview;
                         const completedDepth = payload.completedDepth ?? prevDbg.completedDepth;
@@ -1622,19 +1611,6 @@ const App: React.FC = () => {
                     detachSearchListener(handleWorkerMessage);
                     await executeMoveWithDelay(bestMove, currentTurn, isAutoMode, delay);
                     return;
-                } else {
-                    detachSearchListener(handleWorkerMessage);
-                    console.warn('[AI] SEARCH_COMPLETE gameId mismatch', {
-                        got: payload?.gameId,
-                        expect: capturedGameId
-                    });
-                    setAiSearchDebug(prev => ({
-                        ...prev,
-                        active: false,
-                        lastEvent: `COMPLETE ignored gameId ${payload?.gameId}!=${capturedGameId}`,
-                        lastProgressAt: Date.now()
-                    }));
-                    setIsThinking(false);
                 }
             }
         };
@@ -1714,6 +1690,7 @@ const App: React.FC = () => {
     useEffect(() => {
         //console.log('AI Effect triggered:', { turn, playerColor, gameOver, isReplaying, isSetupMode, redIsAuto, blackIsAuto });
         // Check if current player should be controlled by AI
+        if (appScreen !== 'game') return;
         const shouldAIMove = (turn === 'red' && redIsAuto) || (turn === 'black' && blackIsAuto);
         
         if (shouldAIMove && !gameOver && !pendingGameOver && !isReplaying && !isSetupMode && !isThinking) {
@@ -1742,7 +1719,7 @@ const App: React.FC = () => {
             aiSearchCleanupRef.current?.();
             aiSearchCleanupRef.current = null;
         };
-    }, [turn, playerColor, gameOver, pendingGameOver, isReplaying, isSetupMode, difficulty, gameId, redIsAuto, blackIsAuto]);
+    }, [appScreen, turn, playerColor, gameOver, pendingGameOver, isReplaying, isSetupMode, difficulty, gameId, redIsAuto, blackIsAuto]);
 
     const executeMove = async (move: Move, moveTurn?: Color): Promise<boolean> => {
         //console.log('executeMove called with move:', move, 'moveTurn:', moveTurn);
@@ -1772,6 +1749,7 @@ const App: React.FC = () => {
         const preMoveEval = (cachedPre && cachedPre.hash === preHash)
             ? { red: cachedPre.red, black: cachedPre.black }
             : await workerGetDetailedEval(board, turn, isReplaying, playDepth);
+        if (!isCurrentGame()) return false;
         
         const targetPiece = board[move.to.r][move.to.c];
         //console.log('executeMove: targetPiece:', targetPiece);
@@ -1801,7 +1779,7 @@ const App: React.FC = () => {
                 target,
                 id: Date.now() 
             });
-            setTimeout(() => setFlyingPiece(null), 2000);
+            setTimeout(() => { if (isCurrentGame()) setFlyingPiece(null); }, 2000);
         }
         
         // 创建新棋盘状态（在所有路径中都能访问）
@@ -1817,7 +1795,9 @@ const App: React.FC = () => {
         // 注意：以下 await 期间不要 setMoveAnimation/setBoard，否则会出现「动画已开、棋盘未变」的中间帧
         // 将军/捉子各算一次，供重复检测与历史共用
         const isCheck = await isBoardInCheck(newBoard, nextTurn);
+        if (!isCurrentGame()) return false;
         const capturingResult = await isCapturingThreat(board, move, turn);
+        if (!isCurrentGame()) return false;
         
         // 长将/长捉检测已在searchAndExecuteMove函数中完成，这里不再重复检测
         // 只对玩家手动走棋进行检测，且至少有3个历史记录才进行检测
@@ -1828,6 +1808,7 @@ const App: React.FC = () => {
                 newHash, positionHistory, move, board, turn,
                 { isCheck, capturingResult }
             );
+            if (!isCurrentGame()) return false;
             
             if (repetitionCheck.violation) {
                 console.log('👤 玩家手动走棋违规，判负');
@@ -1839,6 +1820,7 @@ const App: React.FC = () => {
         }
 
         const terminal = await workerCheckGameState(newBoard, nextTurn);
+        if (!isCurrentGame()) return false;
         
         // 只有在没有长将/长捉违规的情况下，才更新历史记录
         // boardHistory包含初始局面和每一步移动后的局面，长度为moveHistory.length + 1
@@ -1925,9 +1907,10 @@ const App: React.FC = () => {
         // 使用setTimeout确保在下次渲染后执行，此时capturedInfo已经更新
         if (targetPiece) {
             setTimeout(() => {
+                if (!isCurrentGame()) return;
                 setRecentlyCaptured({ color: targetPiece.color, type: targetPiece.type });
                 // 4秒后清除最近被吃的棋子标记，与旋转动画时长匹配
-                setTimeout(() => setRecentlyCaptured(null), 4000);
+                setTimeout(() => { if (isCurrentGame()) setRecentlyCaptured(null); }, 4000);
             }, 0);
         };
         // 走子后立刻根据已算好的将军结果更新提示（将/帅闪动）
@@ -1941,6 +1924,8 @@ const App: React.FC = () => {
         
         // 本步只算 post；结果写入缓存供下一手作 pre
         const postMoveEval = await workerGetDetailedEval(newBoard, nextTurn, isReplaying, playDepth);
+        if (!isCurrentGame()) return false;
+        if (evalGen !== moveEvalGenRef.current) return true;
         cachedBoardEvalRef.current = {
             hash: newHash,
             red: postMoveEval.red,
@@ -1982,9 +1967,6 @@ const App: React.FC = () => {
                 black: blackDiff
             }
         };
-        if (evalGen !== moveEvalGenRef.current) {
-            return true;
-        }
         if (moveAnimActiveRef.current) {
             pendingMoveEvalRef.current = evaluationData;
         } else {
@@ -2164,6 +2146,7 @@ const App: React.FC = () => {
         } catch {
             return;
         }
+        if (!isCurrentGame()) return;
         if (!legal.some((m) => m.r === to.r && m.c === to.c)) {
             console.warn('联机着法非法，已忽略', { from, to });
             return;
@@ -2173,7 +2156,7 @@ const App: React.FC = () => {
         try {
             await executeMoveRef.current({ from, to }, currentTurn);
         } finally {
-            applyingRemoteRef.current = false;
+            if (isCurrentGame()) applyingRemoteRef.current = false;
         }
     };
 
@@ -2222,9 +2205,7 @@ const App: React.FC = () => {
         setAppScreen('lobby');
         clearRoomQuery();
         applyingRemoteRef.current = false;
-        // The lobby must not retain the engine's large TT/eval buffers.
-        terminateWorker();
-        resetGameStateRef.current();
+        resetGameStateRef.current(true);
     };
 
     const applyLocalSide = (side: 'red' | 'black') => {
@@ -2241,9 +2222,6 @@ const App: React.FC = () => {
     };
 
     const prepareFreshGame = (mode: LocalPlayMode | 'online') => {
-        // Entering from the lobby creates one worker. Do not recreate an
-        // already-fresh worker and temporarily overlap two large backing stores.
-        if (mode !== 'online') ensureWorker();
         resetGameStateRef.current();
         if (mode === 'ai' || mode === 'red') {
             applyLocalSide('red');
@@ -2367,7 +2345,15 @@ const App: React.FC = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    const resetGameState = () => {
+    const resetGameState = (returningToLobby = false) => {
+        detachGameListeners();
+        workerRef.reset();
+        ensureWorker(returningToLobby);
+        if (animationTimeoutRef.current) clearTimeout(animationTimeoutRef.current);
+        animationTimeoutRef.current = null;
+        moveEvalGenRef.current++;
+        moveAnimActiveRef.current = false;
+        pendingMoveEvalRef.current = null;
         // 清除游戏结束定时器
         if (gameOverTimerRef.current) {
             clearTimeout(gameOverTimerRef.current);
@@ -2470,8 +2456,6 @@ const App: React.FC = () => {
     resetGameStateRef.current = resetGameState;
 
     const handleRestart = () => {
-        // Restart inside an active game intentionally drops all search state.
-        recreateWorker();
         resetGameState();
     };
     const handleSwitchSide = () => {
@@ -2572,6 +2556,7 @@ const App: React.FC = () => {
             
             setGameOver(null);
             const checkState = await workerIsCheck(prevBoard, newTurn);
+            if (!isCurrentGame()) return;
             setCheckAlert(checkState);
             setHintMove(null);
             // 悔棋后面目变化，丢弃评估缓存以免下一步误用
@@ -2659,6 +2644,7 @@ const App: React.FC = () => {
                 return;
             }
             const checkState = await workerIsCheck(board, 'black');
+            if (!isCurrentGame()) return;
             if (checkState) {
                 alert("Black General cannot start in Check.");
                 return;
@@ -2732,6 +2718,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         
         const reader = new FileReader();
         reader.onload = async (event) => {
+            if (!isCurrentGame()) return;
             try {
                 const jsonData = event.target?.result as string;
                 const gameData = JSON.parse(jsonData);
@@ -2839,6 +2826,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             newBoard[toPos.r][toPos.c] = { type, color };
             newSupply[color][type]--;
         }
+        if (!isCurrentGame()) return;
         setBoard(newBoard);
         setSetupSupply(newSupply);
         playMoveSound();
@@ -2995,6 +2983,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         const replayBoard = allReplayBoards[index] || createInitialBoard();
         const replayTurn: Color = index % 2 === 0 ? 'red' : 'black';
         const inCheck = await workerIsCheck(replayBoard, replayTurn);
+        if (!isCurrentGame()) return;
         setCheckAlert(inCheck);
         if (inCheck) playCheckSound();
     };
@@ -3037,6 +3026,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             
             // 计算当前局面的评估分数
             const currentEval = await workerGetDetailedEval(currentBoard, currentTurn, isReplaying, isAnalysisMode ? analysisDepth : playDepth);
+            if (!isCurrentGame()) return;
             
             let preEvalRed, preEvalBlack;
             let postEvalRed, postEvalBlack;
@@ -3093,6 +3083,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                 
                 // 计算上一步局面的评估分数（即Before分数）
                 const previousEval = await workerGetDetailedEval(previousBoard, previousTurn, isReplaying, isAnalysisMode ? analysisDepth : playDepth);
+                if (!isCurrentGame()) return;
                 
                 // Before是上一步局面的分数
                 preEvalRed = previousEval.red;
@@ -3200,7 +3191,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                 }
 
                 const handleWorkerMessage = (e: MessageEvent) => {
-                    if (e.data.type === 'SEARCH_COMPLETE') {
+                    if (e.data.type === 'SEARCH_COMPLETE' && e.data.payload.gameId === capturedGameId) {
                         workerRef.current?.removeEventListener('message', handleWorkerMessage);
                         resolve({
                             bestMove: decodeMove(e.data.payload.bestMove),
@@ -3220,9 +3211,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                 };
 
                 workerRef.current.addEventListener('message', handleWorkerMessage);
-                workerRef.current.postMessage({
-                    type: 'SEARCH',
-                    payload: {
+                workerRef.search({
                     board: encodeBoardToSearchCodes(currentBoard),
                     turn: currentTurn,
                     depth: searchDepth,
@@ -3233,11 +3222,10 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     lmrEnabled,
                     exactRootScores: true,
                     exactRootLimit: analysisScale
-                    }
                 });
             });
             
-            // 处理分析结果，使用worker返回的完整深度为4的搜索结果
+            if (!isCurrentGame()) return;
             const movesWithScores = (searchResult.allMovesWithScores || []).map((item: any, index: number) => {
                 // 直接使用worker返回的完整moveSequence
                 // 由于worker已经为每个根节点着法计算了完整的深度为4的序列
@@ -3277,6 +3265,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             if (isSetupMode) {
                 try {
                     const evaluation = await workerGetDetailedEval(currentBoard, currentTurn, false, analysisDepth);
+                    if (!isCurrentGame()) return;
                     // 将worker返回的评估结果转换为moveEvaluation期望的格式
                     const formattedEvaluation = {
                         pre: evaluation,
@@ -3338,6 +3327,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         if (boardHistory.length > 0 && moveHistory.length > 0) {
             try {
                 const notation = await convertMovesToNotation(boardHistory, moveHistory);
+                if (!isCurrentGame()) return;
                 setReplayNotation(notation);
             } catch (error) {
                 console.error('Failed to get replay notation:', error);
@@ -3367,7 +3357,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                         target,
                         id: Date.now() 
                     });
-                    setTimeout(() => setFlyingPiece(null), 2000);
+                    setTimeout(() => { if (isCurrentGame()) setFlyingPiece(null); }, 2000);
                 }
                 
                 // 设置行棋动画
@@ -3479,9 +3469,11 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
 
         void (async () => {
             const inCheck = await workerIsCheck(currentBoard, currentTurn);
+            if (!isCurrentGame()) return;
             setCheckAlert(inCheck);
             if (inCheck) playCheckSound();
             const terminal = await workerCheckGameState(currentBoard, currentTurn);
+            if (!isCurrentGame()) return;
             if (terminal.status !== 'playing') armPendingGameOver(terminal);
             else clearPendingGameOver();
         })();
@@ -3631,6 +3623,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
 
         const reader = new FileReader();
         reader.onload = async (e) => {
+            if (!isCurrentGame()) return;
             try {
                 const content = e.target?.result as string;
                 const gameData = JSON.parse(content);
@@ -3669,6 +3662,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     const notationData = gameData.notation;
                     // 转换为坐标移动，传递初始局面
                     moves = await convertNotationToMoves(notationData, startBoard);
+                    if (!isCurrentGame()) return;
                     // 生成棋盘历史，支持从特定初始局面开始
                     boardHistory = generateBoardHistory(moves, startBoard);
                 } else {
@@ -3796,6 +3790,7 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             isReplaying,
             isAnalysisMode ? analysisDepth : playDepth
         );
+        if (!isCurrentGame()) return;
         const formatted = {
             pre: evaluation,
             post: evaluation,
@@ -3890,7 +3885,6 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
         };
         aiSearchDebugRef.current = postedDebug;
         setAiSearchDebug(postedDebug);
-        analysisSearchActiveRef.current = true;
         if (workerRef.current) {
             const prevListener = aiSearchListenerRef.current;
             if (prevListener) {
@@ -3926,7 +3920,6 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     return;
                 }
                 if (type === 'SEARCH_COMPLETE') {
-                    analysisSearchActiveRef.current = false;
                     workerRef.current?.removeEventListener('message', handleAnalysisMessage);
                     if (aiSearchListenerRef.current === handleAnalysisMessage) {
                         aiSearchListenerRef.current = null;
@@ -3969,20 +3962,17 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
             };
             aiSearchListenerRef.current = handleAnalysisMessage;
             workerRef.current.addEventListener('message', handleAnalysisMessage);
-            workerRef.current.postMessage({
-                type: 'SEARCH',
-                payload: {
-                    board: encodeBoardToSearchCodes(board),
-                    turn: currentTurn,
-                    depth: analysisDepth,
-                    randomness: DIFFICULTIES[difficulty].randomness,
-                    ply: 0,
-                    gameId: newGameId,
-                    openingBookEnabled,
-                    lmrEnabled,
-                    exactRootScores: true,
-                    exactRootLimit: analysisScale
-                }
+            workerRef.search({
+                board: encodeBoardToSearchCodes(board),
+                turn: currentTurn,
+                depth: analysisDepth,
+                randomness: DIFFICULTIES[difficulty].randomness,
+                ply: 0,
+                gameId: newGameId,
+                openingBookEnabled,
+                lmrEnabled,
+                exactRootScores: true,
+                exactRootLimit: analysisScale
             });
         }
     };
@@ -4179,7 +4169,6 @@ ${otherProps}${otherProps ? ',\n' : ''}  "initialBoard": ${initialBoardStr}
                     onStartReplay={startReplay}
                     onGameOverAction={() => {
                         if (onlineInfo) {
-                            // 返回大厅会重置棋局并释放 Worker，不会立即重建引擎。
                             leaveToLobby();
                             return;
                         }

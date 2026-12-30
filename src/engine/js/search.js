@@ -2655,6 +2655,19 @@ const resetSearchHeuristics = (maxDepth) => {
     historyTable.fill(0);
 };
 
+// Only called between searches. Invalidate the TT by generation so a new
+// game keeps the allocated buffers but cannot reuse entries from the last one.
+export const resetGameSearchState = () => {
+    activeSearchPieceState = null;
+    searchState.board = null;
+    leafPly = -1;
+    transpositionTable.clear();
+    transpositionTable.resetStats();
+    clearEvalCache();
+    resetSearchHeuristics(0);
+    Object.assign(perfStats, createPerfStats());
+};
+
 const storeKillerMove = (depth, move) => {
     const index = depth * 2;
     const first = killerMoves[index];
