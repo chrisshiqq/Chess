@@ -47,7 +47,7 @@ export const configureSearch = ({
     // JSC 会把从未改写过的模块变量当作常量。值没变就不赋值，对弈时诊断分支和剪枝参数可直接折叠。
     const nextProfile = !!profile;
     if (searchProfile !== nextProfile) searchProfile = nextProfile;
-    const nextMetrics = !!metrics;
+    const nextMetrics = !!metrics || nextProfile;
     if (collectSearchMetrics !== nextMetrics) collectSearchMetrics = nextMetrics;
     const nextLmrMinDepth = lmrEnabled ? Math.max(2, lmrMinDepth | 0) : LMR_DISABLED_MIN_DEPTH;
     if (searchLmrMinDepth !== nextLmrMinDepth) searchLmrMinDepth = nextLmrMinDepth;

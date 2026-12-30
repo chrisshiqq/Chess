@@ -26,6 +26,7 @@ export interface SearchOptions {
   nmpReduction?: number;
   iterativeDepthLimit?: number;
   ttMaxAge?: number;
+  ttReuseScope?: string | null;
 }
 
 export type WorkerRequest =

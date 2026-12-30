@@ -13,12 +13,9 @@ export const frameWatches = new Int32Array(FRAME_COUNT * REL_SQUARES);
 export const frameSources = new Int32Array(FRAME_COUNT * 32);
 export const framePalace = new Int32Array(FRAME_COUNT * 32);
 export const frameMobility = new Uint8Array(FRAME_COUNT * 32);
-export const frameAlive = new Int32Array(FRAME_COUNT);
 export const frameAttackedTargets = new Int32Array(FRAME_COUNT);
 export const frameCaptureSources = new Int32Array(FRAME_COUNT);
 export const framePalaceSources = new Int32Array(FRAME_COUNT);
-export const frameRedMobility = new Int32Array(FRAME_COUNT);
-export const frameBlackMobility = new Int32Array(FRAME_COUNT);
 
 function watchRay(base, squareCodes, bit, square, step, distance, blockers, palaceDistance) {
     for (let i = 0; i < distance; i++) {

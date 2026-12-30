@@ -1,5 +1,5 @@
 import { parentPort } from 'node:worker_threads';
-import { performance, PerformanceObserver } from 'node:perf_hooks';
+import { PerformanceObserver } from 'node:perf_hooks';
 import { createSearchEngine } from '../src/engine/core/search-engine.js';
 
 console.log = () => {};
@@ -17,7 +17,6 @@ parentPort.on('message', ({ type, payload }) => {
   });
   observer.observe({ entryTypes: ['gc'], buffered: false });
   gc.heapBefore = process.memoryUsage().heapUsed;
-  const started = performance.now();
   const mode = payload.mode === 'analysis' || payload.exactRootScores
     ? 'analysis'
     : 'play';
@@ -25,7 +24,6 @@ parentPort.on('message', ({ type, payload }) => {
     ...payload,
     progress: () => {}
   });
-  const thinkingTime = Math.round(performance.now() - started);
   gc.heapAfter = process.memoryUsage().heapUsed;
   observer.disconnect();
   const fromBook = !!result.fromBook;
@@ -36,8 +34,7 @@ parentPort.on('message', ({ type, payload }) => {
       ...result,
       gameId: payload.gameId,
       fromBook,
-      thinkingTime,
-      perf: searchEngine.snapshotPerfStats(),
+      perf: payload.metrics || payload.profile ? searchEngine.snapshotPerfStats() : null,
       gc,
     }
   });

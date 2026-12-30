@@ -39,14 +39,11 @@ import {
     LEAF_EMPTY_FRAME,
     LEAF_PLY_LIMIT,
     addLeafWatches,
-    frameAlive,
     frameAttackedTargets,
-    frameBlackMobility,
     frameCaptureSources,
     frameMobility,
     framePalace,
     framePalaceSources,
-    frameRedMobility,
     frameSources,
     frameWatches
 } from './leaf-checkpoint.js';
@@ -150,15 +147,22 @@ const scratchLeafRelationPairs = new Float64Array(scratchSourceBuffer.buffer, 8,
 // 祖先的帧不会被覆盖，回溯时只需退一层。
 const LEAF_CHECKPOINT_MIN_DEPTH = 2;
 const leafDirtySlots = new Int32Array(LEAF_PLY_LIMIT);
-// 最后一步仅因落点换色而受影响的子，叶评估可直接转移其攻守关系。
+// 吃子时，落点换色但仍被占。目标槽及需转移的来源与完整脏掩码分开保存。
+// 检查点和走法生成仍要看到所有受影响的来源。
 const leafTransferSources = new Int32Array(LEAF_PLY_LIMIT);
 const leafTransferTarget = new Uint8Array(LEAF_PLY_LIMIT);
+// 每层保存检查点中尚存棋子的机动总数。红黑各用 16 位，无需在叶节点回扫被吃子。
+const leafMobility = new Int32Array(LEAF_PLY_LIMIT);
+// 一帧 32 个 Uint8 机动值，可按 8 个字复制，不创建临时视图。
+const mobilityWords = new Int32Array(frameMobility.buffer);
 const leafFrameAtPly = new Uint8Array(LEAF_PLY_LIMIT);
 let scratchLeafPalaceSources = 0;
 let leafPly = -1; // Active only during searches using incremental leaf relations.
 const scratchPinRank = new Int8Array(32);
 const scratchPinFile = new Int8Array(32);
 const scratchPinOnlySq = new Int8Array(32);
+// 仅在一次叶评估内复用。第一个掩码记录已查守子，第二个记录确认被牵制的子。
+const pinMasks = new Int32Array(2);
 const scratchLeafTotals = new Int32Array(6);
 let scratchLeafAttackedTargetMask = 0;
 // 最近一次未命中评估缓存的叶节点中，仍可沿用检查点关系的来源。仅在 leafRelationScratchFresh 时读取。
@@ -569,25 +573,49 @@ const moveResolvesKnownChecks = (fromSq, toSq, generalSq, checkInfo) => {
     return true;
 };
 
-// 走子后是否使己方将不安全（飞将或被将）。调用前须已 makeSearchMove。
+const recordKingScan = (generalMove) => {
+    perfStats.kingSafetyFullChecks++;
+    if (generalMove) perfStats.kingSafetyFullReasons.generalMove++;
+    else perfStats.kingSafetyFullReasons.inCheck++;
+};
+
+const recordExposedLines = (affected, evasion) => {
+    if (!affected) {
+        perfStats.kingSafetyFastSkips++;
+        return;
+    }
+    perfStats.kingSafetyFullChecks++;
+    if (evasion) perfStats.kingSafetyFullReasons.evasionDiscover++;
+    else perfStats.kingSafetyFullReasons.lineOrHorse++;
+};
+
+// 走子后是否使己方将不安全。调用前须已 makeSearchMove。
 const moveReceivesCheck = (color, fromSq, toSq, wasInCheck, checkInfo, capturedCode) => {
-    const pieceState = searchState;
-    const generalSq = color === SIDE_RED ? pieceState.redGeneralSq : pieceState.blackGeneralSq;
+    const state = searchState;
+    const generalSq = color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
     if (generalSq === toSq || (wasInCheck && checkInfo.count === 0)) {
+        if (collectSearchMetrics) recordKingScan(generalSq === toSq);
         return isKingInCheckAtSquare(color, generalSq);
     }
-    if (wasInCheck && !moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) return true;
-    return moveExposesCheck(color, generalSq, fromSq, toSq, !wasInCheck && capturedCode !== 0);
+    if (wasInCheck && !moveResolvesKnownChecks(fromSq, toSq, generalSq, checkInfo)) {
+        if (collectSearchMetrics) {
+            perfStats.kingSafetyFastSkips++;
+            perfStats.kingSafetyFullReasons.evasionReject++;
+        }
+        return true;
+    }
+    return moveExposesCheck(color, generalSq, fromSq, toSq, !wasInCheck && capturedCode !== 0, wasInCheck);
 };
 
 // 己方非将帅走子后，只可能新增直线攻击或腾腿马将。
-const moveExposesCheck = (color, generalSq, fromSq, toSq, capture) => {
+const moveExposesCheck = (color, generalSq, fromSq, toSq, capture, evasion) => {
     const state = searchState;
     const base = generalSq * REL_SQUARES;
     const fromRel = SEARCH_GENERAL_REL[base + fromSq];
     // 吃子后落点仍被占，且换成己方子。原本安全的将只需检查起点腾出的射线和马腿。
     const affected = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
         (capture ? 0 : SEARCH_GENERAL_REL[base + toSq] & GENERAL_REL_LINE);
+    if (collectSearchMetrics) recordExposedLines(affected, evasion);
     if (!affected) return false;
     const lines = affected & GENERAL_REL_LINE;
     const attackerIsRed = color !== SIDE_RED;
@@ -600,7 +628,7 @@ const moveExposesCheck = (color, generalSq, fromSq, toSq, capture) => {
 const moveReceivesCheckAfterKnownResolution = (color, fromSq, toSq) => {
     const state = searchState;
     const generalSq = color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
-    return moveExposesCheck(color, generalSq, fromSq, toSq, false);
+    return moveExposesCheck(color, generalSq, fromSq, toSq, false, true);
 };
 
 // 从伪合法着法中过滤出不送将/不飞将的合法着法（UI/根节点/开局库校验）
@@ -836,6 +864,19 @@ const isPinnedGuard = (slot) => {
     scratchPinRank[slot] = rank;
     scratchPinFile[slot] = file;
     scratchPinOnlySq[slot] = onlySq;
+    return true;
+};
+
+const isPinnedGuardCached = (slot) => {
+    const bit = 1 << slot;
+    if (pinMasks[0] & bit) {
+        if (collectSearchMetrics) perfStats.pinCacheHits++;
+        return (pinMasks[1] & bit) !== 0;
+    }
+    if (collectSearchMetrics) perfStats.pinChecks++;
+    pinMasks[0] |= bit;
+    if (!isPinnedGuard(slot)) return false;
+    pinMasks[1] |= bit;
     return true;
 };
 
@@ -1327,9 +1368,36 @@ const advanceTrueStagedMoves = (
             moves, moveCount, stage, currentPlayer, ttMove, killer0, killer1
         );
         if (searchProfile) perfStats.prepareMoveGenMs += performance.now() - started;
+        if (collectSearchMetrics) {
+            perfStats.stagedGeneration.stages[stage]++;
+            perfStats.stagedGeneration.generated[stage] += added;
+        }
         if (added > 0) break;
     }
     return nextStage;
+};
+
+const recordTopMoveSource = (moves, moveCount, ttMove, killer0, killer1) => {
+    if (moveCount <= 0) return;
+    const move = moves[0];
+    const sources = perfStats.moveOrdering.topMoveSources;
+    if (move === ttMove) sources.tt++;
+    else if (move === killer0 || move === killer1) sources.killer++;
+    else if (searchState.squareCodes[move & MOVE_TO_MASK] !== 0) sources.capture++;
+    else sources.quiet++;
+};
+
+const recordFirstLegalMove = (depth, moveIndex) => {
+    const ordering = perfStats.moveOrdering;
+    ordering.firstLegalMovesByDepth[depth] =
+        (ordering.firstLegalMovesByDepth[depth] || 0) + 1;
+    ordering.firstLegalMoveIndexTotalByDepth[depth] =
+        (ordering.firstLegalMoveIndexTotalByDepth[depth] || 0) + moveIndex;
+};
+
+const recordFirstLegalCutoff = (depth) => {
+    const cutoffs = perfStats.moveOrdering.firstLegalCutoffsByDepth;
+    cutoffs[depth] = (cutoffs[depth] || 0) + 1;
 };
 
 // 机动力按相对 baseFrame 的差值累加：调用方加上检查点总数即可，不必再对未变动的子求和。
@@ -1512,9 +1580,8 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
     scratchLeafAttackedTargetMask = attackedTargetMask;
 };
 
-// 叶评估专用：与 buildLeafContributions 的计算完全相同，但只求合计，不写逐子的机动力和九宫控制。
-// 那份数据只有检查点会读。改动其中一个时，另一个必须同步。
-const sumLeafContributions = (sourceMask, baseFrame) => {
+// 叶评估直接累加保留来源和脏子贡献，不回写检查点。脏子的攻守计算与 buildLeafContributions 同步。
+const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
     const baseSlots = baseFrame * 32;
     const pieceState = searchState;
     const squareCodes = pieceState.squareCodes;
@@ -1531,10 +1598,18 @@ const sumLeafContributions = (sourceMask, baseFrame) => {
     pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
     pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
     pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
-    let redMobility = 0;
-    let blackMobility = 0;
+    // 父帧保留的机动力已排除被吃的子，只需再加脏子的差值。
+    let redMobility = mobility & 0xffff;
+    let blackMobility = mobility >>> 16;
     let redPalace = 0;
     let blackPalace = 0;
+    let palaceSources = keep & framePalaceSources[baseFrame];
+    while (palaceSources) {
+        const slot = 31 - Math.clz32(palaceSources);
+        palaceSources ^= 1 << slot;
+        if (slotCodes[slot] < 8) redPalace |= framePalace[baseSlots + slot];
+        else blackPalace |= framePalace[baseSlots + slot];
+    }
     let attackedTargetMask = 0;
 
     // 车炮的行列索引基址已按起点存好，低位留给对应行列的占位掩码。
@@ -1684,9 +1759,7 @@ const refreshLeafCheckpoint = () => {
     const frame = leafPly;
     const alive = state.alive;
     buildLeafContributions(alive, LEAF_EMPTY_FRAME, frame);
-    frameAlive[frame] = alive;
-    frameRedMobility[frame] = scratchLeafTotals[2];
-    frameBlackMobility[frame] = scratchLeafTotals[5];
+    leafMobility[frame] = scratchLeafTotals[2] | (scratchLeafTotals[5] << 16);
     frameAttackedTargets[frame] = scratchLeafAttackedTargetMask;
     framePalaceSources[frame] = scratchLeafPalaceSources;
     frameSources.set(scratchLeafSources, frame * 32);
@@ -1708,6 +1781,7 @@ const refreshLeafCheckpoint = () => {
 // 未变脏的子所依赖的格子都没变，它的贡献和 watch 条目可以原样沿用。
 const advanceLeafCheckpoint = () => {
     const state = searchState;
+    if (collectSearchMetrics) perfStats.checkpointAdvances++;
     const base = leafFrameAtPly[leafPly];
     const frame = leafPly;
     const baseSlots = base * 32;
@@ -1716,26 +1790,24 @@ const advanceLeafCheckpoint = () => {
     const alive = state.alive;
     const sources = alive & leafDirtySlots[leafPly];
     const keep = alive ^ sources;
-    for (let slot = 0; slot < slotCount; slot++) {
+    for (let i = 0; i < 8; i++) {
+        mobilityWords[frame * 8 + i] = mobilityWords[base * 8 + i];
+    }
+    // 只有保留且实际控制九宫的来源将被读取，其他槽位无需复制。
+    const keptPalace = framePalaceSources[base] & keep;
+    let pending = keptPalace;
+    while (pending) {
+        const slot = 31 - Math.clz32(pending);
+        pending ^= 1 << slot;
         framePalace[frameSlots + slot] = framePalace[baseSlots + slot];
-        frameMobility[frameSlots + slot] = frameMobility[baseSlots + slot];
     }
     buildLeafContributions(sources, base, frame);
 
-    let redMobility = frameRedMobility[base] + scratchLeafTotals[2];
-    let blackMobility = frameBlackMobility[base] + scratchLeafTotals[5];
-    let captured = frameAlive[base] ^ alive;
-    while (captured) {
-        const slot = 31 - Math.clz32(captured);
-        const bit = 1 << slot;
-        captured ^= bit;
-        if (state.slotCodes[slot] < 8) redMobility -= frameMobility[baseSlots + slot];
-        else blackMobility -= frameMobility[baseSlots + slot];
-    }
-    frameAlive[frame] = alive;
-    frameRedMobility[frame] = redMobility;
-    frameBlackMobility[frame] = blackMobility;
-    framePalaceSources[frame] = (framePalaceSources[base] & keep) | scratchLeafPalaceSources;
+    const mobility = leafMobility[leafPly];
+    const redMobility = (mobility & 0xffff) + scratchLeafTotals[2];
+    const blackMobility = (mobility >>> 16) + scratchLeafTotals[5];
+    leafMobility[frame] = redMobility | (blackMobility << 16);
+    framePalaceSources[frame] = keptPalace | scratchLeafPalaceSources;
 
     const redSlots = state.redSlots;
     // 无守分的符号对应目标颜色，与增量叶评估使用同一攻守筛选方式。
@@ -1754,8 +1826,11 @@ const advanceLeafCheckpoint = () => {
 
     const baseSquares = base * REL_SQUARES;
     const frameSquares = frame * REL_SQUARES;
-    for (let sq = 0; sq < REL_SQUARES; sq++) {
+    // 一次处理三个格，棋盘共 90 格。
+    for (let sq = 0; sq < REL_SQUARES; sq += 3) {
         frameWatches[frameSquares + sq] = frameWatches[baseSquares + sq] & keep;
+        frameWatches[frameSquares + sq + 1] = frameWatches[baseSquares + sq + 1] & keep;
+        frameWatches[frameSquares + sq + 2] = frameWatches[baseSquares + sq + 2] & keep;
     }
     addLeafWatches(frame, state, sources);
     leafFrameAtPly[leafPly] = frame;
@@ -1770,7 +1845,7 @@ const hasLegalLeafGuard = (target, guards) => {
     if (guards & state.generalSlotMask) return true;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
-        if (!isPinnedGuard(slot) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
+        if (!isPinnedGuardCached(slot) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
         guards ^= 1 << slot;
     }
     return false;
@@ -1784,7 +1859,7 @@ const multiAttackThreat = (target, attacks, guards, unguarded) => {
         const bit = check & -check;
         check ^= bit;
         const source = 31 - Math.clz32(bit);
-        if (isPinnedGuard(source) && !pinnedCanGuardSquare(source, state.slotToSquare[target])) {
+        if (isPinnedGuardCached(source) && !pinnedCanGuardSquare(source, state.slotToSquare[target])) {
             guards ^= bit;
         }
     }
@@ -1795,10 +1870,39 @@ const multiAttackThreat = (target, attacks, guards, unguarded) => {
     return unguarded < 0 ? -(score >> 1) : score >> 1;
 };
 
+const recordLeafStats = (sources, targets, keep, frameSlots) => {
+    const pieceState = searchState;
+    const generals = pieceState.generalSlotMask;
+    let dirtyCount = 0;
+    let dirty = sources >>> 0;
+    while (dirty) {
+        dirty &= dirty - 1;
+        dirtyCount++;
+    }
+    perfStats.leafRelationCalls++;
+    perfStats.leafDirtySlotCount += dirtyCount;
+    if (dirtyCount > perfStats.leafDirtySlotMax) perfStats.leafDirtySlotMax = dirtyCount;
+    let palace = keep & (generals | pieceState.typeSlots[SEARCH_TYPE.advisor] |
+        pieceState.typeSlots[SEARCH_TYPE.elephant]);
+    while (palace) {
+        const slot = 31 - Math.clz32(palace);
+        palace ^= 1 << slot;
+        perfStats.workSaved.palaceMobilityAddsSaved += frameMobility[frameSlots + slot];
+    }
+    let attacked = targets >>> 0;
+    while (attacked) {
+        attacked &= attacked - 1;
+        perfStats.leafAttackedTargets++;
+    }
+};
+
 // 返回红方视角的威胁净分。evalSide 是轮到走棋的一方。
 const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     const pieceState = searchState;
     const relationStart = searchProfile ? performance.now() : 0;
+    // 牵制缓存不能跨叶局面复用。清空只发生在叶评估入口，不进入走子/撤销热路径。
+    pinMasks[0] = 0;
+    pinMasks[1] = 0;
     let tacticalMs = 0;
     const redSlots = pieceState.redSlots;
     const tracked = leafPly >= 0 && leafPly < LEAF_PLY_LIMIT;
@@ -1808,12 +1912,12 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     // 转移来源是存活脏子的子集，这些子仍保留其余关系。
     const sources = tracked ? (leafDirtySlots[leafPly] & aliveMask) ^ transfer : aliveMask;
     const keep = aliveMask ^ sources;
-    sumLeafContributions(sources, frame);
+    sumLeafContributions(sources, frame, tracked ? leafMobility[leafPly] : 0, keep);
     if (transfer) {
         // 落点仍被占，将关系转给新目标。攻守和牵制均在合并后按当前局面判断。
-        const mover = pieceState.squareToSlot[leafTransferTarget[leafPly]];
+        const mover = leafTransferTarget[leafPly];
         scratchLeafSources[mover] |= transfer;
-        if (transfer & ((redSlots & (1 << mover)) ? ~redSlots : redSlots)) {
+        if (transfer & (redSlots ^ (pieceState.unguardedThreat[mover] >> 31))) {
             scratchLeafAttackedTargetMask |= 1 << mover;
         }
     }
@@ -1866,25 +1970,8 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     scratchLeafAttackedTargetMask = targets;
     scratchLeafKeep = keep;
 
-    // 脏子的差值已在上面累加；这里补上检查点总数，并扣掉检查点之后被吃掉的子。
-    let redMobility = frameRedMobility[frame], blackMobility = frameBlackMobility[frame];
-    let captured = frameAlive[frame] & ~aliveMask;
-    while (captured) {
-        const slot = 31 - Math.clz32(captured);
-        const bit = 1 << slot;
-        captured ^= bit;
-        if (pieceState.slotCodes[slot] < 8) redMobility -= frameMobility[frameSlots + slot];
-        else blackMobility -= frameMobility[frameSlots + slot];
-    }
-    scratchLeafTotals[2] += redMobility;
-    scratchLeafTotals[5] += blackMobility;
-    let palaceSources = keep & framePalaceSources[frame];
-    while (palaceSources) {
-        const slot = 31 - Math.clz32(palaceSources);
-        const bit = 1 << slot;
-        palaceSources ^= bit;
-        scratchLeafPalaceAttack[pieceState.slotCodes[slot] >>> 3] |= framePalace[frameSlots + slot];
-    }
+    if (collectSearchMetrics) recordLeafStats(sources, targets, keep, frameSlots);
+
     if (searchProfile) {
         perfStats.leafTacticalMs += tacticalMs;
         perfStats.leafRelationsMs += performance.now() - relationStart - tacticalMs;
@@ -1911,16 +1998,24 @@ const recordLegalTreeMove = (from, to, capturedSlot, capturedCode) => {
         const dirty = leafDirtySlots[leafPly - 1] | frameWatches[watches + from];
         let affected;
         let transfer = 0;
-        // 吃子不改变炮架、马腿、象眼的占用状态。若被吃子先前移动过，
-        // 当时就已标记其落点的依赖。将帅沿用完整依赖。
-        if (capturedSlot >= 0 && (capturedCode & 7) !== 1) {
-            affected = frameSources[base * 32 + capturedSlot];
-            transfer = affected & ~dirty;
-            leafTransferTarget[leafPly] = to;
+        let mobility = leafMobility[leafPly - 1];
+        if (capturedSlot >= 0) {
+            const index = base * 32 + capturedSlot;
+            // 仅扣除检查点里的原始值。曾移动过的被吃子也不会再计入存活脏子。
+            const color = capturedCode >>> 3;
+            mobility -= frameMobility[index] << (color * 16);
+            if ((capturedCode & 7) !== 1) {
+                affected = frameSources[index];
+                transfer = affected & ~dirty;
+                leafTransferTarget[leafPly] = searchState.squareToSlot[to];
+            } else {
+                affected = frameWatches[watches + to];
+            }
         } else {
             affected = frameWatches[watches + to];
         }
-        // 转移只适用于当前叶评估。后续走子、生成吃子和新检查点仍使用完整脏子集合。
+        leafMobility[leafPly] = mobility;
+        // 吃子落点仍被占。攻守来源可直接指向移动子，走法生成和新检查点仍使用完整脏掩码。
         leafFrameAtPly[leafPly] = base;
         leafDirtySlots[leafPly] = dirty | affected;
         leafTransferSources[leafPly] = transfer;
@@ -1932,7 +2027,9 @@ const recordNullTreeMove = () => {
     if (++leafPly < LEAF_PLY_LIMIT) {
         leafFrameAtPly[leafPly] = leafFrameAtPly[leafPly - 1];
         leafDirtySlots[leafPly] = leafDirtySlots[leafPly - 1];
-        leafTransferSources[leafPly] = 0;
+        leafTransferSources[leafPly] = leafTransferSources[leafPly - 1];
+        leafMobility[leafPly] = leafMobility[leafPly - 1];
+        leafTransferTarget[leafPly] = leafTransferTarget[leafPly - 1];
     }
 };
 
@@ -2235,7 +2332,10 @@ const moveGivesCheck = (checkedColor, fromSq, toSq, moverCode) => {
     const attackerIsRed = checkedColor === SIDE_BLACK;
     const generalSq = attackerIsRed ? state.blackGeneralSq : state.redGeneralSq;
     // Capturing a general leaves a terminal child without that king.
-    if (generalSq < 0) return true;
+    if (generalSq < 0) {
+        if (collectSearchMetrics) perfStats.checkFilterFullTrue++;
+        return true;
+    }
     const base = generalSq * REL_SQUARES;
     const fromRel = SEARCH_GENERAL_REL[base + fromSq];
     const toKey = base + toSq;
@@ -2244,13 +2344,21 @@ const moveGivesCheck = (checkedColor, fromSq, toSq, moverCode) => {
     const direct = (moverCode & 3) === 3 ? GENERAL_REL_DIRECT : 0;
     const affected = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
         (toRel & (GENERAL_REL_LINE | direct));
-    if (affected === 0) return false;
+    if (affected === 0) {
+        if (collectSearchMetrics) perfStats.checkFilterRejects++;
+        return false;
+    }
     const lines = affected & GENERAL_REL_LINE;
-    return (lines !== 0 && touchedLineChecksKing(attackerIsRed, generalSq, lines)) ||
+    const givesCheck = (lines !== 0 && touchedLineChecksKing(attackerIsRed, generalSq, lines)) ||
         ((fromRel & GENERAL_REL_HORSE_LEG) !== 0 &&
             unblockedHorseChecksKing(state.squareCodes, attackerIsRed, generalSq, fromRel)) ||
         ((affected & GENERAL_REL_DIRECT) !== 0 &&
             movedHorseOrSoldierChecksKing(state.squareCodes, attackerIsRed, generalSq, toSq, toKey, moverCode));
+    if (collectSearchMetrics) {
+        if (givesCheck) perfStats.checkFilterFullTrue++;
+        else perfStats.checkFilterFullFalse++;
+    }
+    return givesCheck;
 };
 
 
@@ -2286,9 +2394,19 @@ for (let code = 1; code < 16; code++) {
 
 
 // bench / profile 用。对弈默认不采集。
-let perfStats = {
+const createPerfStats = () => ({
     alphaBetaCalls: 0,
     legalMovesSearched: 0,
+    legalityCheckMs: 0,
+    illegalMovesSkipped: 0,
+    kingSafetyFullChecks: 0,
+    kingSafetyFastSkips: 0,
+    kingSafetyFullReasons: { inCheck: 0, generalMove: 0, lineOrHorse: 0, evasionReject: 0, evasionDiscover: 0 },
+    isCheckFromStateCalls: 0,
+    checkFilterRejects: 0,
+    checkFilterFullTrue: 0,
+    checkFilterFullFalse: 0,
+    nmpProbeNodes: 0,
     lmrAttempts: 0,
     lmrReSearches: 0,
     pvsAttempts: 0,
@@ -2299,6 +2417,26 @@ let perfStats = {
     fastLeafEvalMs: 0,
     leafRelationsMs: 0,
     leafTacticalMs: 0,
+    leafRelationCalls: 0,
+    leafDirtySlotCount: 0,
+    leafDirtySlotMax: 0,
+    leafAttackedTargets: 0,
+    pinChecks: 0,
+    pinCacheHits: 0,
+    checkpointAdvances: 0,
+    depthMs: {},
+    moveOrdering: {
+        topMoveSources: { tt: 0, killer: 0, capture: 0, quiet: 0 },
+        firstLegalMovesByDepth: {},
+        firstLegalCutoffsByDepth: {},
+        firstLegalMoveIndexTotalByDepth: {}
+    },
+    stagedGeneration: {
+        nodes: 0,
+        stages: [0, 0, 0, 0],
+        generated: [0, 0, 0, 0],
+        quietSkipped: 0
+    },
     prepareCheckMs: 0,
     prepareMoveGenMs: 0,
     sortMovesCount: 0,
@@ -2314,45 +2452,23 @@ let perfStats = {
     staticEvalCacheHits: 0,
     staticEvalCacheMisses: 0,
     evaluateBoardMs: 0,
-    prepareSearchInfoMs: 0,
+    workSaved: {
+        qsCaptureSortSkipped: 0, qsCaptureSortRan: 0,
+        palaceMobilityAddsSaved: 0, safetyWordSkips: 0, safetyDestsSkipped: 0
+    },
     startTime: Date.now()
-};
+});
 
+const perfStats = createPerfStats();
 const resetPerfStats = () => {
-    if (!collectSearchMetrics && !searchProfile) return;
-    perfStats.alphaBetaCalls = 0;
-    perfStats.legalMovesSearched = 0;
-    perfStats.lmrAttempts = 0;
-    perfStats.lmrReSearches = 0;
-    perfStats.pvsAttempts = 0;
-    perfStats.pvsReSearches = 0;
-    perfStats.nmpAttempts = 0;
-    perfStats.nmpCutoffs = 0;
-    perfStats.fastLeafEvalCount = 0;
-    perfStats.fastLeafEvalMs = 0;
-    perfStats.leafRelationsMs = 0;
-    perfStats.leafTacticalMs = 0;
-    perfStats.prepareCheckMs = 0;
-    perfStats.prepareMoveGenMs = 0;
-    perfStats.sortMovesCount = 0;
-    perfStats.sortMovesMs = 0;
-    perfStats.captureGenCount = 0;
-    perfStats.captureGenMs = 0;
-    perfStats.emitCapturesFromRelCount = 0;
-    perfStats.emitCapturesFromRelMs = 0;
-    perfStats.quiescenceCalls = 0;
-    perfStats.quiescenceCaptureMoves = 0;
-    perfStats.quiescenceDeltaPruned = 0;
-    perfStats.quiescenceDeltaLayers = 0;
-    perfStats.staticEvalCacheHits = 0;
-    perfStats.staticEvalCacheMisses = 0;
-    perfStats.evaluateBoardMs = 0;
-    perfStats.prepareSearchInfoMs = 0;
-    perfStats.startTime = Date.now();
+    if (collectSearchMetrics) Object.assign(perfStats, createPerfStats());
 };
 
 const snapshotPerfStats = () => {
     const elapsed = Date.now() - perfStats.startTime;
+    const checkFilterFallthrough = perfStats.checkFilterFullTrue + perfStats.checkFilterFullFalse;
+    const checkFilterAttempts = perfStats.checkFilterRejects + checkFilterFallthrough;
+    const legalityChecks = perfStats.kingSafetyFastSkips + perfStats.kingSafetyFullChecks;
     const evalHits = perfStats.staticEvalCacheHits;
     const evalMisses = perfStats.staticEvalCacheMisses;
     return {
@@ -2360,6 +2476,29 @@ const snapshotPerfStats = () => {
         profile: searchProfile,
         alphaBetaCalls: perfStats.alphaBetaCalls,
         legalMovesSearched: perfStats.legalMovesSearched,
+        legalityChecks,
+        legalityCheckMs: perfStats.legalityCheckMs,
+        illegalMovesSkipped: perfStats.illegalMovesSkipped,
+        kingSafety: collectSearchMetrics ? {
+            fullChecks: perfStats.kingSafetyFullChecks,
+            fastSkips: perfStats.kingSafetyFastSkips,
+            skipRate: legalityChecks
+                ? Number((perfStats.kingSafetyFastSkips / legalityChecks * 100).toFixed(2))
+                : 0,
+            fullReasons: { ...perfStats.kingSafetyFullReasons },
+            isCheckFromStateCalls: perfStats.isCheckFromStateCalls,
+            isCheckFromStateSkipped: checkFilterAttempts
+        } : null,
+        checkFilter: collectSearchMetrics ? {
+            attempts: checkFilterAttempts,
+            rejects: perfStats.checkFilterRejects,
+            fallthrough: checkFilterFallthrough,
+            rejectRate: checkFilterAttempts
+                ? Number((perfStats.checkFilterRejects / checkFilterAttempts * 100).toFixed(2))
+                : 0,
+            fullTrue: perfStats.checkFilterFullTrue,
+            fullFalse: perfStats.checkFilterFullFalse
+        } : null,
         lmr: collectSearchMetrics ? {
             minDepth: searchLmrMinDepth,
             minMove: searchLmrMinMove,
@@ -2380,6 +2519,7 @@ const snapshotPerfStats = () => {
             minDepth: searchNmpMinDepth,
             reduction: searchNmpReduction,
             attempts: perfStats.nmpAttempts,
+            probeNodes: perfStats.nmpProbeNodes,
             cutoffs: perfStats.nmpCutoffs,
             cutoffRate: perfStats.nmpAttempts
                 ? Number((perfStats.nmpCutoffs / perfStats.nmpAttempts * 100).toFixed(2))
@@ -2387,10 +2527,24 @@ const snapshotPerfStats = () => {
         } : null,
         fastLeafEvalCount: perfStats.fastLeafEvalCount,
         fastLeafEvalMs: perfStats.fastLeafEvalMs,
-        leafRelations: searchProfile ? {
+        leafRelations: collectSearchMetrics ? {
             relationMs: perfStats.leafRelationsMs,
-            tacticalMs: perfStats.leafTacticalMs
+            tacticalMs: perfStats.leafTacticalMs,
+            calls: perfStats.leafRelationCalls,
+            dirtySlotCount: perfStats.leafDirtySlotCount,
+            averageDirtySlots: perfStats.leafRelationCalls
+                ? Number((perfStats.leafDirtySlotCount / perfStats.leafRelationCalls).toFixed(2))
+                : 0,
+            maxDirtySlots: perfStats.leafDirtySlotMax,
+            attackedTargets: perfStats.leafAttackedTargets,
+            averageAttackedTargets: perfStats.leafRelationCalls
+                ? Number((perfStats.leafAttackedTargets / perfStats.leafRelationCalls).toFixed(2))
+                : 0,
+            pinChecks: perfStats.pinChecks,
+            pinCacheHits: perfStats.pinCacheHits
         } : null,
+        checkpointAdvances: perfStats.checkpointAdvances,
+        depthMs: collectSearchMetrics ? { ...perfStats.depthMs } : null,
         prepareCheckMs: perfStats.prepareCheckMs,
         prepareMoveGenMs: perfStats.prepareMoveGenMs,
         sortMovesCount: perfStats.sortMovesCount,
@@ -2408,7 +2562,35 @@ const snapshotPerfStats = () => {
         evalCacheSize: EVAL_CACHE_SIZE,
         evalCacheBytes: evalCacheKeys.byteLength + evalCacheValues.byteLength + zeroKeyValid.byteLength,
         evaluateBoardMs: perfStats.evaluateBoardMs,
-        prepareSearchInfoMs: perfStats.prepareSearchInfoMs,
+        prepareSearchInfoMs: perfStats.prepareCheckMs + perfStats.prepareMoveGenMs,
+        workSaved: collectSearchMetrics ? { ...perfStats.workSaved } : null,
+        moveOrdering: collectSearchMetrics ? {
+            topMoveSources: { ...perfStats.moveOrdering.topMoveSources },
+            byDepth: Object.fromEntries(Object.keys(perfStats.moveOrdering.firstLegalMovesByDepth).map((d) => {
+                const firstLegalMoves = perfStats.moveOrdering.firstLegalMovesByDepth[d] || 0;
+                const firstLegalCutoffs = perfStats.moveOrdering.firstLegalCutoffsByDepth[d] || 0;
+                return [d, {
+                    firstLegalMoves,
+                    firstLegalCutoffs,
+                    firstLegalCutoffRate: firstLegalMoves
+                        ? Number((firstLegalCutoffs / firstLegalMoves * 100).toFixed(2))
+                        : 0,
+                    averageFirstLegalMoveIndex: firstLegalMoves
+                        ? Number((perfStats.moveOrdering.firstLegalMoveIndexTotalByDepth[d] / firstLegalMoves).toFixed(2))
+                        : 0
+                }];
+            }))
+        } : null,
+        stagedGeneration: collectSearchMetrics ? {
+            nodes: perfStats.stagedGeneration.nodes,
+            stages: [...perfStats.stagedGeneration.stages],
+            generated: [...perfStats.stagedGeneration.generated],
+            quietSkipped: perfStats.stagedGeneration.quietSkipped,
+            quietSkipRate: perfStats.stagedGeneration.nodes
+                ? Number((perfStats.stagedGeneration.quietSkipped /
+                    perfStats.stagedGeneration.nodes * 100).toFixed(2))
+                : 0
+        } : null,
         tt: transpositionTable.getStats()
     };
 };
@@ -2541,15 +2723,31 @@ for (let side = 0; side < 2; side++) {
     }
 }
 
-// 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 searchState 已载入当前局面）
-const evaluateLeaf = (evalSide) => {
+const recordSkippedEscapes = (mask) => {
+    perfStats.workSaved.safetyWordSkips++;
+    while (mask) {
+        mask &= mask - 1;
+        perfStats.workSaved.safetyDestsSkipped++;
+    }
+};
+
+const recordSafetyStats = (blackPalaceAttack, redPalaceAttack) => {
     const pieceState = searchState;
-    const __t0 = searchProfile ? performance.now() : 0;
-    const netThreat = calculateIncrementalLeafRelations(pieceState.alive, evalSide);
+    if (!blackPalaceAttack && pieceState.redGeneralSq >= 0) {
+        recordSkippedEscapes(GENERAL_ESCAPE_MASK[pieceState.redGeneralSq + 1]);
+    }
+    if (!redPalaceAttack && pieceState.blackGeneralSq >= 0) {
+        recordSkippedEscapes(GENERAL_ESCAPE_MASK[ESCAPE_STRIDE + pieceState.blackGeneralSq + 1]);
+    }
+};
+
+const leafSafety = () => {
+    const pieceState = searchState;
     const blackPalaceAttack = scratchLeafPalaceAttack[1];
     const redPalaceAttack = scratchLeafPalaceAttack[0];
 
     // 九宫控制位图只记录空格。将帅可走方向固定，取交集后每个置位扣 50 分。
+    if (collectSearchMetrics) recordSafetyStats(blackPalaceAttack, redPalaceAttack);
     let netSafety = 0;
     if (blackPalaceAttack) {
         let bits = blackPalaceAttack & GENERAL_ESCAPE_MASK[pieceState.redGeneralSq + 1];
@@ -2565,6 +2763,15 @@ const evaluateLeaf = (evalSide) => {
             netSafety += 50;
         }
     }
+    return netSafety;
+};
+
+// 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 searchState 已载入当前局面）
+const evaluateLeaf = (evalSide) => {
+    const pieceState = searchState;
+    const __t0 = searchProfile ? performance.now() : 0;
+    const netThreat = calculateIncrementalLeafRelations(pieceState.alive, evalSide);
+    const netSafety = leafSafety();
 
     let netTotal;
     if (leafUnityWeights) {
@@ -2588,6 +2795,57 @@ const evaluateLeaf = (evalSide) => {
     }
     return activeSearchInitiator === SIDE_RED ? netTotal : 0 - netTotal;
 };
+
+// 仅供测试。沿同一条路径保留槽号和检查点，逐步对照未跟踪路径的全量评估。
+// 不在搜索中切换策略，也不把恒零的 LEAF_EMPTY_FRAME 用作输出帧。
+export function inspectLeafPathForTest(board, moves, checkpointInterval = 0) {
+    if (activeSearchPieceState || leafPly !== -1) throw new Error('Search in progress');
+    const state = loadSearchPieceState(board, getGameStage());
+    const initialSide = activeSearchInitiator;
+    const snapshot = (side) => {
+        const score = evaluateLeaf(side);
+        const safety = leafSafety();
+        const threat = calculateIncrementalLeafRelations(state.alive, side);
+        const base = (leafPly >= 0 && leafPly < LEAF_PLY_LIMIT ? leafFrameAtPly[leafPly] : LEAF_EMPTY_FRAME) * 32;
+        const sources = scratchLeafSources.map((mask, slot) => state.alive & (1 << slot)
+            ? mask | (frameSources[base + slot] & scratchLeafKeep) : 0);
+        return {
+            threat, safety, score, sources,
+            mobility: [scratchLeafTotals[2], scratchLeafTotals[5]],
+            palace: [...scratchLeafPalaceAttack], attacked: scratchLeafAttackedTargetMask
+        };
+    };
+    try {
+        activeSearchInitiator = SIDE_RED;
+        prepareLeafThreats();
+        snapshotLeafWeights();
+        leafPly = 0;
+        refreshLeafCheckpoint();
+        return moves.map((move, i) => {
+            if (move === null) recordNullTreeMove();
+            else {
+                const { from, to } = move;
+                const captured = state.squareCodes[to];
+                const slot = makeSearchMove(from, to, state.squareCodes[from], captured);
+                recordLegalTreeMove(from, to, slot, captured);
+            }
+            const ply = leafPly;
+            const side = (i + 1) & 1;
+            const incremental = snapshot(side);
+            leafPly = -1;
+            const full = snapshot(side);
+            leafPly = ply;
+            if (checkpointInterval && ply % checkpointInterval === 0 && ply < LEAF_PLY_LIMIT && leafDirtySlots[ply]) {
+                advanceLeafCheckpoint();
+            }
+            return { incremental, full };
+        });
+    } finally {
+        leafPly = -1;
+        activeSearchInitiator = initialSide;
+        leafRelationScratchFresh = false;
+    }
+}
 
 // 搜索用净分：完整形势评估（关系/威胁/安全/机动），仅跳过终局着法枚举；带 Zobrist 缓存
 // 威胁分与轮到谁走有关，缓存键须区分行棋方。
@@ -2714,11 +2972,17 @@ const allCapturesPruned = (targetBits, slotMaterial, standPat, maximizing, alpha
     return true;
 };
 
+const recordCaptureSort = (moveCount) => {
+    perfStats.quiescenceCaptureMoves += moveCount;
+    if (moveCount > 1) perfStats.workSaved.qsCaptureSortRan++;
+    else perfStats.workSaved.qsCaptureSortSkipped++;
+};
+
 const quiescence = (
     alpha, beta, currentPlayer, boardHash, qsPly, knownInCheck
 ) => {
     const maximizing = currentPlayer === activeSearchInitiator;
-    if (searchProfile) perfStats.quiescenceCalls++;
+    if (collectSearchMetrics) perfStats.quiescenceCalls++;
     // 未被将时只估分一次，达到边界就不进入走子循环。被将时没有静态截断。
     let standPat = 0;
     if (!knownInCheck) {
@@ -2805,7 +3069,7 @@ const continueQuiescence = (
     } else {
         moveCount = generateQuiescenceMoves(currentPlayer, moves);
     }
-    if (searchProfile) perfStats.quiescenceCaptureMoves += moveCount;
+    if (collectSearchMetrics && !knownInCheck) recordCaptureSort(moveCount);
     if (moveCount === 0) return knownInCheck ? qsMateBySide[currentPlayer] : standPat;
 
     if (knownInCheck) {
@@ -2850,6 +3114,7 @@ const continueQuiescence = (
             (checkInfo.count === 1 || !isCannonScreenSquare(fromSq, checkInfo));
         // 静搜沿用上层检查点，确认合法后再记录本步影响的格子。
         const undoCapturedSlot = makeSearchMove(fromSq, toSq, moverCode, capturedCode);
+        const checkStart = searchProfile ? performance.now() : 0;
         const receivesCheck = knownChecksResolved
             ? moveReceivesCheckAfterKnownResolution(
                 currentPlayer, fromSq, toSq
@@ -2857,7 +3122,9 @@ const continueQuiescence = (
             : moveReceivesCheck(
                 currentPlayer, fromSq, toSq, knownInCheck, checkInfo, capturedCode
             );
+        if (searchProfile) perfStats.legalityCheckMs += performance.now() - checkStart;
         if (receivesCheck) {
+            if (collectSearchMetrics) perfStats.illegalMovesSkipped++;
             unmakeSearchMove(
                 fromSq, toSq, undoCapturedSlot,
                 moverCode, capturedCode, parentVerifyHash, parentPosition
@@ -3043,6 +3310,7 @@ const alphaBeta = (
     if (canNmp) {
         const reduction = Math.min(searchNmpReduction, d - 1);
         const nullDepth = d - 1 - reduction;
+        const probeStartNodes = collectSearchMetrics ? perfStats.alphaBetaCalls : 0;
         if (collectSearchMetrics) perfStats.nmpAttempts++;
         recordNullTreeMove();
         const nullValue = maximizing
@@ -3054,6 +3322,7 @@ const alphaBeta = (
                 nullDepth, alpha, alpha + NULL_WINDOW, nextPlayer,
                 searchDepth, boardHash, false, false, null
             );
+        if (collectSearchMetrics) perfStats.nmpProbeNodes += perfStats.alphaBetaCalls - probeStartNodes;
         leafPly--;
         if ((maximizing && nullValue >= beta) || (!maximizing && nullValue <= alpha)) {
             if (collectSearchMetrics) perfStats.nmpCutoffs++;
@@ -3066,6 +3335,7 @@ const alphaBeta = (
     const killer1 = killerMoves[plyFromRoot * 2 + 1];
     let nextTrueStagedStage = 4;
     if (!knownInCheck) {
+        if (collectSearchMetrics) perfStats.stagedGeneration.nodes++;
         // 杀手着成对清空，新着总是写入第一项。跳过必为空的前缀阶段。
         const firstStage = ttMove ? 0 : killer0 ? 1 : 2;
         nextTrueStagedStage = advanceTrueStagedMoves(
@@ -3076,6 +3346,7 @@ const alphaBeta = (
     } else {
         sortSearchMoves(moves, moveCount, ttMove, killer0, killer1, knownInCheck);
     }
+    if (collectSearchMetrics) recordTopMoveSource(moves, moveCount, ttMove, killer0, killer1);
 
     let bestEval = maximizing ? -SEARCH_INF : SEARCH_INF;
     let bestMove = 0;
@@ -3114,6 +3385,7 @@ const alphaBeta = (
         const undoCapturedSlot = makeSearchMove(
             fromSq, toSq, moverCode, capturedCode
         );
+        const checkStart = searchProfile ? performance.now() : 0;
         const receivesCheck = knownChecksResolved
             ? moveReceivesCheckAfterKnownResolution(
                 currentPlayer, fromSq, toSq
@@ -3121,7 +3393,9 @@ const alphaBeta = (
             : moveReceivesCheck(
                 currentPlayer, fromSq, toSq, knownInCheck, checkInfo, capturedCode
             );
+        if (searchProfile) perfStats.legalityCheckMs += performance.now() - checkStart;
         if (receivesCheck) {
+            if (collectSearchMetrics) perfStats.illegalMovesSkipped++;
             unmakeSearchMove(
                 fromSq, toSq, undoCapturedSlot,
                 moverCode, capturedCode, parentVerifyHash, parentPosition
@@ -3132,6 +3406,7 @@ const alphaBeta = (
         const nextHash = boardHash ^ moveHashDelta;
         const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode);
         legalMovesFound++;
+        if (collectSearchMetrics && legalMovesFound === 1) recordFirstLegalMove(d, moveIndex);
         if (collectSearchMetrics) perfStats.legalMovesSearched++;
         // LMR：未将军时，靠后的安静着先减深空窗；看起来能改进 α/β 再全深回搜
         const canLmr = lmrAllowed &&
@@ -3257,6 +3532,10 @@ const alphaBeta = (
         else beta = Math.min(beta, value);
 
         if (beta <= alpha) {
+            if (collectSearchMetrics) {
+                if (legalMovesFound === 1) recordFirstLegalCutoff(d);
+                if (nextTrueStagedStage < 4) perfStats.stagedGeneration.quietSkipped++;
+            }
             if (!isCapture) {
                 storeKillerMove(plyFromRoot, move);
                 addHistoryScore(move, d);
@@ -3447,6 +3726,8 @@ const searchBestMove = (
   qsMateBySide[side ^ 1] = QS_MATE_WIN;
   activeEvalKey = zobristHasher.evalInitiatorKeys[side];
   resetSearchHeuristics(maxDepth);
+  // 根节点扫描一次，子节点从父着的增量判将复用结果。
+  if (collectSearchMetrics) perfStats.isCheckFromStateCalls++;
   const rootInCheck = isKingInCheckAtSquare(side, rootGeneralSq);
   if (rootInCheck) collectCheckersFromState(side, scratchRootCheckInfo);
   const rootCheckInfo = rootInCheck ? scratchRootCheckInfo : null;
@@ -3558,6 +3839,7 @@ const searchBestMove = (
 
   const iterativeDepthLimit = Math.max(maxDepth, searchContext.iterativeDepthLimit | 0);
   for (let currentDepth = 1; currentDepth <= iterativeDepthLimit; currentDepth++) {
+    const depthStarted = collectSearchMetrics ? performance.now() : 0;
     // 浅层最佳着 + TT 着排到最前，供本层 PVS 第一着全窗使用
     const ttBase = transpositionTable.retrieve(rootTTKey, parentVerifyHash);
     const ttMove = ttBase >= 0 ? ttData[ttBase + 1] >>> TT_W1_MOVE_SHIFT : 0;
@@ -3597,6 +3879,7 @@ const searchBestMove = (
     }
 
     sortRootMovesByScore();
+    if (collectSearchMetrics) perfStats.depthMs[currentDepth] = performance.now() - depthStarted;
     if (analysisSequences && currentDepth === maxDepth) {
       sortAnalysisRootTies(rootMoves, rootScores, analysisSequences);
     }

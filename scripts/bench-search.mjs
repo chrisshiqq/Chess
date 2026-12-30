@@ -1,8 +1,10 @@
 import { Worker } from 'worker_threads';
+import { once } from 'node:events';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { createInitialSearchBoard } from '../src/engine/js/piece-code.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const scriptPath = fileURLToPath(import.meta.url);
@@ -37,43 +39,44 @@ function printCpuProfile(profileDir, priorFiles) {
   }
 }
 
-function makeInitialBoard() {
-  const board = Array.from({ length: 10 }, () => Array(9).fill(null));
-  const back = ['chariot', 'horse', 'elephant', 'advisor', 'general', 'advisor', 'elephant', 'horse', 'chariot'];
-  for (let c = 0; c < 9; c++) {
-    board[0][c] = { type: back[c], color: 'red' };
-    board[9][c] = { type: back[c], color: 'black' };
-  }
-  board[2][1] = { type: 'cannon', color: 'red' };
-  board[2][7] = { type: 'cannon', color: 'red' };
-  board[7][1] = { type: 'cannon', color: 'black' };
-  board[7][7] = { type: 'cannon', color: 'black' };
-  for (let c = 0; c < 9; c += 2) {
-    board[3][c] = { type: 'soldier', color: 'red' };
-    board[6][c] = { type: 'soldier', color: 'black' };
-  }
-  return board;
-}
-
-function runSearch(depth, exactRootScores, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(workerPath, { type: 'module' });
-    const started = Date.now();
-    worker.on('message', (message) => {
-      if (message.type === 'SEARCH_COMPLETE') {
-        worker.terminate();
-        resolve({ wallMs: Date.now() - started, payload: message.payload });
+async function runSearch(options) {
+  const worker = new Worker(workerPath, { type: 'module' });
+  const board = createInitialSearchBoard();
+  const runs = [];
+  let first;
+  try {
+    for (let i = 0; i < warmup + repetitions; i++) {
+      const started = Date.now();
+      const response = once(worker, 'message');
+      worker.postMessage({
+        type: 'SEARCH',
+        payload: {
+          ...options, board, turn: 'red', randomness: 0, gameId: i + 1,
+          openingBookEnabled: false, ply: 0, ttReuseScope: null
+        }
+      });
+      const [{ type, payload }] = await response;
+      const wallMs = Date.now() - started;
+      if (type !== 'SEARCH_COMPLETE' || payload.fromBook || payload.completedDepth !== options.depth ||
+          !Number.isFinite(payload.thinkingTime)) {
+        throw new Error('Unexpected search result at run ' + (i + 1));
       }
-    });
-    worker.on('error', reject);
-    worker.postMessage({
-      type: 'SEARCH',
-      payload: {
-        board: makeInitialBoard(), turn: 'red', depth, randomness: 0, gameId: 1,
-        openingBookEnabled: false, ply: 0, exactRootScores, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction
+      first ??= payload;
+      if (first.bestMove !== payload.bestMove || first.bestMoveScore !== payload.bestMoveScore) {
+        throw new Error('Search result changed at run ' + (i + 1));
       }
-    });
-  });
+      if (i >= warmup) runs.push({ wallMs, payload });
+    }
+  } finally {
+    await worker.terminate();
+  }
+  const samplesMs = runs.map(run => run.payload.thinkingTime);
+  runs.sort((a, b) => a.payload.thinkingTime - b.payload.thinkingTime);
+  const middle = runs.length >> 1;
+  const median = runs[middle];
+  const medianMs = runs.length % 2 ? median.payload.thinkingTime
+    : (median.payload.thinkingTime + runs[middle - 1].payload.thinkingTime) / 2;
+  return { ...median, samplesMs, medianMs };
 }
 
 function formatMove(move) {
@@ -102,7 +105,7 @@ function printDepthOrdering(byDepth) {
 }
 
 function printSummary(label, run) {
-  const { payload, wallMs } = run;
+  const { payload, wallMs, samplesMs, medianMs } = run;
   const perf = payload.perf || {};
   const tt = perf.tt || {};
   const top = perf.moveOrdering?.topMoveSources || {};
@@ -114,7 +117,9 @@ function printSummary(label, run) {
   const nmp = perf.nmp;
 
   console.log(`wallMs=${wallMs}`);
-  console.log(`thinkingTimeMs=${payload.thinkingTime}`);
+  if (warmup || repetitions > 1) console.log(`warmup=${warmup} samplesMs=${samplesMs.join(',')}`);
+  console.log(`thinkingTimeMs=${medianMs}`);
+  console.log(`bestMoveCode=${payload.bestMove}`);
   console.log(`best=${formatMove(payload.bestMove)}`);
   console.log(`score=${payload.bestMoveScore}`);
   console.log(`completedDepth=${payload.completedDepth ?? 0}`);
@@ -126,6 +131,18 @@ function printSummary(label, run) {
     console.log(`rootPvMoves=${withPv}/${scoredMoves.length}`);
     console.log(`topPv=${topPv.join(' | ') || 'empty'}`);
   }
+  const summary = {
+    label,
+    wallMs,
+    thinkingTimeMs: medianMs,
+    samplesMs,
+    bestMoveCode: payload.bestMove,
+    bestMove: formatMove(payload.bestMove),
+    score: payload.bestMoveScore,
+    completedDepth: payload.completedDepth ?? 0,
+    perf: payload.perf
+  };
+  if (!payload.perf) return summary;
   console.log(`alphaBeta=${perf.alphaBetaCalls}`);
   console.log(`legalSearched=${perf.legalMovesSearched}`);
   console.log(`numericLeafCount=${perf.fastLeafEvalCount}`);
@@ -213,10 +230,10 @@ function printSummary(label, run) {
     console.log(`  fullFalse=${checkFilter.fullFalse}`);
   }
 
-  if (relations && perf.profile) {
-    console.log('leafRelations:');
-    console.log(`  relationMs=${Math.round(relations.relationMs ?? 0)}`);
-    console.log(`  tacticalMs=${Math.round(relations.tacticalMs ?? 0)}`);
+  if (relations) {
+    console.log('leafRelations:', relations);
+    console.log(`checkpointAdvances=${perf.checkpointAdvances}`);
+    console.log('depthMs:', perf.depthMs);
   }
 
   if (lmr) {
@@ -240,6 +257,7 @@ function printSummary(label, run) {
     console.log(`  minDepth=${nmp.minDepth}`);
     console.log(`  reduction=${nmp.reduction}`);
     console.log(`  attempts=${nmp.attempts}`);
+    console.log(`  probeNodes=${nmp.probeNodes}`);
     console.log(`  cutoffs=${nmp.cutoffs}`);
     console.log(`  cutoffRate=${nmp.cutoffRate}%`);
   }
@@ -267,15 +285,7 @@ function printSummary(label, run) {
     console.log(`  quiescenceCalls=${perf.quiescenceCalls}`);
   }
 
-  return {
-    label,
-    wallMs,
-    thinkingTimeMs: payload.thinkingTime,
-    bestMove: formatMove(payload.bestMove),
-    score: payload.bestMoveScore,
-    completedDepth: payload.completedDepth ?? 0,
-    perf
-  };
+  return summary;
 }
 
 const depth = Number(process.argv[2]) || 8;
@@ -296,7 +306,12 @@ if (pathMode === 'cpuperf' && process.env.BENCH_CPU_PROF_CHILD !== '1') {
 }
 
 const profile = pathMode === 'profile';
-const metrics = process.env.BENCH_METRICS !== '0';
+const metrics = profile || process.env.BENCH_METRICS !== '0';
+const repetitions = Number(process.env.BENCH_RUNS ?? 1);
+const warmup = Number(process.env.BENCH_WARMUP ?? 0);
+if (!Number.isSafeInteger(repetitions) || repetitions < 1 || !Number.isSafeInteger(warmup) || warmup < 0) {
+  throw new Error('BENCH_RUNS must be a positive integer and BENCH_WARMUP a nonnegative integer');
+}
 const lmrMinMove = Number(process.env.BENCH_LMR_MIN_MOVE ?? 5);
 const nmpMinDepth = Number(process.env.BENCH_NMP_MIN_DEPTH ?? 3);
 const nmpReduction = Number(process.env.BENCH_NMP_REDUCTION ?? 2);
@@ -308,8 +323,11 @@ if (!jobs.length) throw new Error(`Unknown mode: ${mode}`);
 const results = [];
 for (const job of jobs) {
   console.log(`\n=== Bench depth=${depth} ${job.label} (opening book off) ===`);
-  results.push(printSummary(job.label, await runSearch(depth, job.exact, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction)));
+  const run = await runSearch({
+    depth, exactRootScores: job.exact, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction
+  });
+  results.push(printSummary(job.label, run));
 }
 const outPath = join(__dirname, `bench-d${depth}-${profile ? 'profile' : 'latest'}.json`);
-writeFileSync(outPath, JSON.stringify({ depth, mode, profile, metrics, lmrMinMove, nmpMinDepth, nmpReduction, results }, null, 2));
+writeFileSync(outPath, JSON.stringify({ depth, mode, profile, metrics, warmup, repetitions, lmrMinMove, nmpMinDepth, nmpReduction, results }, null, 2));
 console.log(`\nSaved JSON: ${outPath}`);
