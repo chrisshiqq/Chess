@@ -163,8 +163,6 @@ let leafPly = -1; // Active only during searches using incremental leaf relation
 const scratchPinRank = new Int8Array(32);
 const scratchPinFile = new Int8Array(32);
 const scratchPinOnlySq = new Int8Array(32);
-// 仅在一次叶评估内复用。第一个掩码记录已查守子，第二个记录确认被牵制的子。
-const pinMasks = new Int32Array(2);
 const scratchLeafTotals = new Int32Array(6);
 let scratchLeafAttackedTargetMask = 0;
 // 最近一次未命中评估缓存的叶节点中，仍可沿用检查点关系的来源。仅在 leafRelationScratchFresh 时读取。
@@ -200,11 +198,12 @@ const EVAL_VERIFY_HASH_BY_CODE = Array.from({ length: 16 }, () => new Int32Array
     }
 })();
 
-// 每组连续三项为校验哈希、带符号的位置分和主哈希，走子时三项共用下标。
-const SEARCH_PIECE_SQUARE = new Int32Array(16 * REL_SQUARES * 3);
+// 每组连续四项为校验哈希、带符号的位置分、主哈希和叶评估查表字，走子时共用下标。
+const SEARCH_PIECE_SQUARE = new Int32Array(16 * REL_SQUARES * 4);
 for (let code = 1; code < 16; code++) {
     for (let sq = 0; sq < REL_SQUARES; sq++) {
-        const index = (code * REL_SQUARES + sq) * 3;
+        const index = (code * REL_SQUARES + sq) * 4;
+        SEARCH_PIECE_SQUARE[index + 3] = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
         SEARCH_PIECE_SQUARE[index] = EVAL_VERIFY_HASH_BY_CODE[code][sq];
         SEARCH_PIECE_SQUARE[index + 1] = code < 8
             ? SEARCH_POSITION_VALUES[code][sq]
@@ -233,6 +232,8 @@ const searchState = {
     unguardedThreat: new Int16Array(32),
     singleThreat: new Int16Array(32 * 32),
     slotToSquare: new Uint8Array(32),
+    // 各子在当前位置的叶评估查表字，随走子更新。叶评估每个局面平均重算 5 到 6 个子，不必每次反查。
+    slotWord: new Int32Array(32),
     // 每种棋子的槽位在一次搜索中固定。吃子、撤销只翻转 alive 中的一位。
     typeSlots: new Int32Array(8),
     redSlots: 0,
@@ -293,6 +294,7 @@ const loadSearchPieceState = (board, gameStage = 'mid') => {
             // 仅敌方目标需要参与攻击结算，空格和哨兵对应零。
             state.attackBits[1 + (side ^ 1) * LEAF_SIDE_STRIDE + slot] = slotBit;
             slotToSquare[slot] = sq;
+            state.slotWord[slot] = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
             squareToSlot[sq] = slot;
             squareCodes[sq] = code;
             rowOccupancy[r] |= 1 << c;
@@ -384,14 +386,14 @@ const makeSearchMove = (fromSq, toSq, moverCode, capturedCode) => {
     state.rowOccupancy[src & 15] ^= (src >>> 8) & 511;
     state.colOccupancy[(src >>> 4) & 15] ^= src >>> 18;
     const moverBase = moverCode * REL_SQUARES;
-    const moverFrom = (moverBase + fromSq) * 3;
-    const moverTo = (moverBase + toSq) * 3;
+    const moverFrom = (moverBase + fromSq) * 4;
+    const moverTo = (moverBase + toSq) * 4;
     let hashDelta = SEARCH_PIECE_SQUARE[moverFrom + 2] ^ SEARCH_PIECE_SQUARE[moverTo + 2];
     state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[moverFrom] ^ SEARCH_PIECE_SQUARE[moverTo];
     state.netPosition += SEARCH_PIECE_SQUARE[moverTo + 1] - SEARCH_PIECE_SQUARE[moverFrom + 1];
     if (capturedSlot >= 0) {
         state.alive ^= 1 << capturedSlot;
-        const capturedAt = (capturedCode * REL_SQUARES + toSq) * 3;
+        const capturedAt = (capturedCode * REL_SQUARES + toSq) * 4;
         hashDelta ^= SEARCH_PIECE_SQUARE[capturedAt + 2];
         state.evalVerificationHash ^= SEARCH_PIECE_SQUARE[capturedAt];
         state.netPosition -= SEARCH_PIECE_SQUARE[capturedAt + 1];
@@ -406,6 +408,7 @@ const makeSearchMove = (fromSq, toSq, moverCode, capturedCode) => {
         state.colOccupancy[(dst >>> 4) & 15] ^= dst >>> 18;
     }
     state.slotToSquare[moverSlot] = toSq;
+    state.slotWord[moverSlot] = SEARCH_PIECE_SQUARE[moverTo + 3];
     state.squareToSlot[fromSq] = -1;
     state.squareToSlot[toSq] = moverSlot;
     state.squareCodes[fromSq] = 0;
@@ -444,6 +447,7 @@ const unmakeSearchMove = (
     state.squareToSlot[toSq] = capturedSlot;
     state.squareCodes[toSq] = capturedCode;
     state.slotToSquare[moverSlot] = fromSq;
+    state.slotWord[moverSlot] = SEARCH_PIECE_SQUARE[(moverCode * REL_SQUARES + fromSq) * 4 + 3];
     state.squareToSlot[fromSq] = moverSlot;
     state.squareCodes[fromSq] = moverCode;
     if ((moverCode & 7) === 1) {
@@ -592,7 +596,7 @@ const recordExposedLines = (affected, evasion) => {
 };
 
 // 走子后是否使己方将不安全。调用前须已 makeSearchMove。
-const moveReceivesCheck = (color, fromSq, toSq, wasInCheck, checkInfo, capturedCode) => {
+const moveReceivesCheck = (color, fromSq, toSq, wasInCheck, checkInfo, capturedCode, openLines = GENERAL_REL_LINE) => {
     const state = searchState;
     const generalSq = color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
     if (generalSq === toSq || (wasInCheck && checkInfo.count === 0)) {
@@ -606,17 +610,17 @@ const moveReceivesCheck = (color, fromSq, toSq, wasInCheck, checkInfo, capturedC
         }
         return true;
     }
-    return moveExposesCheck(color, generalSq, fromSq, toSq, !wasInCheck && capturedCode !== 0, wasInCheck);
+    return moveExposesCheck(color, generalSq, fromSq, toSq, !wasInCheck && capturedCode !== 0, wasInCheck, openLines);
 };
 
 // 己方非将帅走子后，只可能新增直线攻击或腾腿马将。
-const moveExposesCheck = (color, generalSq, fromSq, toSq, capture, evasion) => {
+const moveExposesCheck = (color, generalSq, fromSq, toSq, capture, evasion, openLines) => {
     const state = searchState;
     const base = generalSq * REL_SQUARES;
     const fromRel = SEARCH_GENERAL_REL[base + fromSq];
     // 吃子后落点仍被占，且换成己方子。原本安全的将只需检查起点腾出的射线和马腿。
-    const affected = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
-        (capture ? 0 : SEARCH_GENERAL_REL[base + toSq] & GENERAL_REL_LINE);
+    const affected = (fromRel & (openLines | GENERAL_REL_HORSE_LEG)) |
+        (capture ? 0 : SEARCH_GENERAL_REL[base + toSq] & openLines);
     if (collectSearchMetrics) recordExposedLines(affected, evasion);
     if (!affected) return false;
     const lines = affected & GENERAL_REL_LINE;
@@ -630,7 +634,7 @@ const moveExposesCheck = (color, generalSq, fromSq, toSq, capture, evasion) => {
 const moveReceivesCheckAfterKnownResolution = (color, fromSq, toSq) => {
     const state = searchState;
     const generalSq = color === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq;
-    return moveExposesCheck(color, generalSq, fromSq, toSq, false, true);
+    return moveExposesCheck(color, generalSq, fromSq, toSq, false, true, GENERAL_REL_LINE);
 };
 
 // 从伪合法着法中过滤出不送将/不飞将的合法着法（UI/根节点/开局库校验）
@@ -817,9 +821,10 @@ for (let king = 0; king < REL_SQUARES; king++) {
 }
 
 // 同线时，从保护子向外（背离将）的射线描述。
-const PIN_GUARD_RAY = PIN_GUARD_GEOMETRY.map((geometry, index) => {
+const PIN_GUARD_RAY = Int32Array.from(PIN_GUARD_GEOMETRY, (geometry, index) => {
     const dir = geometry & 7;
-    return dir && dir !== PIN_HORSE ? rayDescriptor(index % REL_SQUARES, 1 << (dir - 1)) : 0;
+    // 不对齐时为零，查表得到两个空阻挡。马的牵制另记 -1。
+    return dir === PIN_HORSE ? -1 : dir ? rayDescriptor(index % REL_SQUARES, 1 << (dir - 1)) : 0;
 });
 // 能构成直线牵制的外侧子：第一子是车、炮、将，或第二子是炮（下标加 16）。红子记 1，黑子记 2。
 const LINE_PINNER = new Uint8Array(32);
@@ -828,8 +833,13 @@ for (const color of [0, 8]) {
     LINE_PINNER[16 + color + 6] = color ? 2 : 1;
 }
 
+// 各兵种走到落点后能直接产生将军的关系。
+const MOVER_CHECK_REL = Uint8Array.from({ length: 16 }, (_, code) =>
+    LINE_PINNER[code] ? GENERAL_REL_LINE : (code & 3) === 3 ? GENERAL_REL_DIRECT : 0);
+
 // 只检查一个存活的非将帅守子。若被牵制，记录它仍能保护的方向或格子。
 const isPinnedGuard = (slot) => {
+    if (collectSearchMetrics) perfStats.pinChecks++;
     const state = searchState;
     const squareCodes = state.squareCodes;
     const ownRed = (state.redSlots & (1 << slot)) !== 0;
@@ -837,13 +847,12 @@ const isPinnedGuard = (slot) => {
     if (king < 0) return false;
     const sq = state.slotToSquare[slot];
     const index = king * REL_SQUARES + sq;
-    const geometry = PIN_GUARD_GEOMETRY[index];
-    if (!geometry) return false;
+    const ray = PIN_GUARD_RAY[index];
     const enemyGeneral = ownRed ? 9 : 1;
     const enemyCannon = enemyGeneral + 5;
-    const dir = geometry & 7;
     let onlySq = -1, rank = -1, file = -1;
-    if (dir === PIN_HORSE) {
+    if (ray < 0) {
+        const geometry = PIN_GUARD_GEOMETRY[index];
         const firstHorse = (geometry >>> 3) & 127;
         const secondHorse = geometry >>> 10;
         const horseCode = enemyGeneral + 2;
@@ -854,13 +863,13 @@ const isPinnedGuard = (slot) => {
         } else return false;
     } else {
         // 外侧通常没有能牵制的敌子，先排除这种情况，再看将与保护子之间。
-        const ray = PIN_GUARD_RAY[index];
         const occ = state.occupancy[ray & 31];
         const pair = blockersOnRay(ray, occ);
         const first = pair & 255;
         const second = pair >>> 8;
         const pinners = LINE_PINNER[squareCodes[first]] | LINE_PINNER[16 + squareCodes[second]];
         if ((pinners & (ownRed ? 2 : 1)) === 0) return false;
+        const geometry = PIN_GUARD_GEOMETRY[index];
         const between = occ & (geometry >>> 3);
         if ((between & (between - 1)) !== 0) return false;
         // 将与保护子之间已有一子时，外侧第一子必须是敌炮。中间为空时还可能被车或将钉住。
@@ -870,7 +879,7 @@ const isPinnedGuard = (slot) => {
         } else {
             const firstCode = squareCodes[first];
             if (firstCode === enemyGeneral || firstCode === enemyGeneral + 1) {
-                if (dir <= PIN_RANK_LOW) rank = SQ_ROW[sq];
+                if ((geometry & 7) <= PIN_RANK_LOW) rank = SQ_ROW[sq];
                 else file = SQ_COL[sq];
             }
             if (squareCodes[second] === enemyCannon) onlySq = second;
@@ -880,19 +889,6 @@ const isPinnedGuard = (slot) => {
     scratchPinRank[slot] = rank;
     scratchPinFile[slot] = file;
     scratchPinOnlySq[slot] = onlySq;
-    return true;
-};
-
-const isPinnedGuardCached = (slot) => {
-    const bit = 1 << slot;
-    if (pinMasks[0] & bit) {
-        if (collectSearchMetrics) perfStats.pinCacheHits++;
-        return (pinMasks[1] & bit) !== 0;
-    }
-    if (collectSearchMetrics) perfStats.pinChecks++;
-    pinMasks[0] |= bit;
-    if (!isPinnedGuard(slot)) return false;
-    pinMasks[1] |= bit;
     return true;
 };
 
@@ -1182,7 +1178,7 @@ const appendCaptures = (moves, end, isRed, candidates) => {
         const code = state.slotCodes[slot];
         const prefix = from << 7;
         if ((code & 3) === 2) { // 车、炮
-            const lineBase = LEAF_PIECE_SQUARE[code * REL_SQUARES + from];
+            const lineBase = state.slotWord[slot];
             const r = lineBase & 15, c = (lineBase >>> 4) & 15;
             const rank = RANK_LINES[(lineBase & 0xfe00) | state.rowOccupancy[r]];
             const file = FILE_LINES[(lineBase >>> 16) | state.colOccupancy[c]];
@@ -1427,7 +1423,7 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
     const squareCodes = pieceState.squareCodes;
     const squareToSlot = pieceState.squareToSlot;
     const slotCodes = pieceState.slotCodes;
-    const slotToSquare = pieceState.slotToSquare;
+    const slotWord = pieceState.slotWord;
     const rowOccupancy = pieceState.rowOccupancy;
     const colOccupancy = pieceState.colOccupancy;
     const relations = scratchSourceBuffer;
@@ -1452,11 +1448,9 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
         const slot = 31 - Math.clz32(sliders);
         const bit = 1 << slot;
         sliders ^= bit;
-        const fromSq = slotToSquare[slot];
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const lineBase = slotWord[slot];
+        const color = (lineBase >>> 8) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
-        const lineBase = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
         const r = lineBase & 15, c = (lineBase >>> 4) & 15;
         const rankLine = RANK_LINES[(lineBase & 0xfe00) | rowOccupancy[r]];
         const fileLine = FILE_LINES[(lineBase >>> 16) | colOccupancy[c]];
@@ -1493,13 +1487,11 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
         const slot = 31 - Math.clz32(horses);
         const bit = 1 << slot;
         horses ^= bit;
-        const fromSq = slotToSquare[slot];
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0, mobilityValue = 0;
-        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
-        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
             const pair = LEAF_HORSE_PAIRS[i];
             if (squareCodes[pair & 127]) continue;
             const d0 = (pair >>> 7) & 127;
@@ -1538,12 +1530,11 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
         const slot = 31 - Math.clz32(elephants);
         const bit = 1 << slot;
         elephants ^= bit;
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
-        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + slotToSquare[slot]];
         let mobilityValue = 0;
-        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
             const packed = LEAF_DEST[i];
             if (squareCodes[packed >>> 7]) continue;
             const target = squareToSlot[packed & 127];
@@ -1561,13 +1552,12 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
         const slot = 31 - Math.clz32(sourceMask);
         const bit = 1 << slot;
         sourceMask ^= bit;
-        const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
         const color = pieceCode >>> 3;
         const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0;
         let mobilityValue = 0;
-        let word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
+        let word = slotWord[slot];
         while (word) {
             const sq = (word & 127) - 1;
             const target = squareToSlot[sq];
@@ -1605,7 +1595,7 @@ const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
     const squareCodes = pieceState.squareCodes;
     const squareToSlot = pieceState.squareToSlot;
     const slotCodes = pieceState.slotCodes;
-    const slotToSquare = pieceState.slotToSquare;
+    const slotWord = pieceState.slotWord;
     const rowOccupancy = pieceState.rowOccupancy;
     const colOccupancy = pieceState.colOccupancy;
     const relations = scratchSourceBuffer;
@@ -1637,11 +1627,9 @@ const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
         const slot = 31 - Math.clz32(sliders);
         const bit = 1 << slot;
         sliders ^= bit;
-        const fromSq = slotToSquare[slot];
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const lineBase = slotWord[slot];
+        const color = (lineBase >>> 8) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
-        const lineBase = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
         const r = lineBase & 15, c = (lineBase >>> 4) & 15;
         const rankLine = RANK_LINES[(lineBase & 0xfe00) | rowOccupancy[r]];
         const fileLine = FILE_LINES[(lineBase >>> 16) | colOccupancy[c]];
@@ -1675,13 +1663,11 @@ const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
         const slot = 31 - Math.clz32(horses);
         const bit = 1 << slot;
         horses ^= bit;
-        const fromSq = slotToSquare[slot];
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0, mobilityValue = 0;
-        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
-        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
             const pair = LEAF_HORSE_PAIRS[i];
             if (squareCodes[pair & 127]) continue;
             const d0 = (pair >>> 7) & 127;
@@ -1717,12 +1703,11 @@ const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
         const slot = 31 - Math.clz32(elephants);
         const bit = 1 << slot;
         elephants ^= bit;
-        const pieceCode = slotCodes[slot];
-        const color = pieceCode >>> 3;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
         const side = 1 + color * LEAF_SIDE_STRIDE;
-        const word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + slotToSquare[slot]];
         let mobilityValue = 0;
-        for (let i = word & 65535, n = word >>> 16; i < n; i++) {
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
             const packed = LEAF_DEST[i];
             if (squareCodes[packed >>> 7]) continue;
             const target = squareToSlot[packed & 127];
@@ -1738,13 +1723,12 @@ const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
         const slot = 31 - Math.clz32(sourceMask);
         const bit = 1 << slot;
         sourceMask ^= bit;
-        const fromSq = slotToSquare[slot];
         const pieceCode = slotCodes[slot];
         const color = pieceCode >>> 3;
         const side = 1 + color * LEAF_SIDE_STRIDE;
         let palace = 0;
         let mobilityValue = 0;
-        let word = LEAF_PIECE_SQUARE[pieceCode * REL_SQUARES + fromSq];
+        let word = slotWord[slot];
         while (word) {
             const sq = (word & 127) - 1;
             const target = squareToSlot[sq];
@@ -1863,7 +1847,7 @@ const hasLegalLeafGuard = (target, guards) => {
     if (guards & state.generalSlotMask) return true;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
-        if (!isPinnedGuardCached(slot) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
+        if (!isPinnedGuard(slot) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
         guards ^= 1 << slot;
     }
     return false;
@@ -1877,7 +1861,7 @@ const multiAttackThreat = (target, attacks, guards, unguarded) => {
         const bit = check & -check;
         check ^= bit;
         const source = 31 - Math.clz32(bit);
-        if (isPinnedGuardCached(source) && !pinnedCanGuardSquare(source, state.slotToSquare[target])) {
+        if (isPinnedGuard(source) && !pinnedCanGuardSquare(source, state.slotToSquare[target])) {
             guards ^= bit;
         }
     }
@@ -1918,9 +1902,6 @@ const recordLeafStats = (sources, targets, keep, frameSlots) => {
 const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     const pieceState = searchState;
     const relationStart = searchProfile ? performance.now() : 0;
-    // 牵制缓存不能跨叶局面复用。清空只发生在叶评估入口，不进入走子/撤销热路径。
-    pinMasks[0] = 0;
-    pinMasks[1] = 0;
     let tacticalMs = 0;
     const redSlots = pieceState.redSlots;
     const tracked = leafPly >= 0 && leafPly < LEAF_PLY_LIMIT;
@@ -2344,8 +2325,26 @@ const isKingInCheckFromState = (color) => isKingInCheckAtSquare(
     color, color === SIDE_RED ? searchState.redGeneralSq : searchState.blackGeneralSq
 );
 
+// 一步棋至多从将线上拿走一子、放上一子。前两子中没有进攻方的车、炮、将，第三子也不是进攻方的炮时，
+// 除非进攻方的线性子自己走到线上，否则这条线不会形成将军。返回仍需逐着检查的将线。
+const openGeneralLines = (generalSq, attackerIsRed) => {
+    if (generalSq < 0) return GENERAL_REL_LINE;
+    const state = searchState;
+    const codes = state.squareCodes;
+    const side = attackerIsRed ? 1 : 2;
+    let open = 0;
+    for (let line = 1; line <= GENERAL_FILE_LOW; line <<= 1) {
+        const pair = rayBlockers(state.occupancy, generalSq, line);
+        const second = pair >>> 8;
+        let pinners = LINE_PINNER[codes[pair & 255]] | LINE_PINNER[codes[second]];
+        if (codes[second]) pinners |= LINE_PINNER[16 + codes[rayBlockers(state.occupancy, second, line) & 255]];
+        if (pinners & side) open |= line;
+    }
+    return open;
+};
+
 // 已 make：增量判断本步是否将军。先按将线/马位腿/兵位快速否证。
-const moveGivesCheck = (checkedColor, fromSq, toSq, moverCode) => {
+const moveGivesCheck = (checkedColor, fromSq, toSq, moverCode, openLines = GENERAL_REL_LINE) => {
     const state = searchState;
     const attackerIsRed = checkedColor === SIDE_BLACK;
     const generalSq = attackerIsRed ? state.blackGeneralSq : state.redGeneralSq;
@@ -2359,9 +2358,8 @@ const moveGivesCheck = (checkedColor, fromSq, toSq, moverCode) => {
     const toKey = base + toSq;
     const toRel = SEARCH_GENERAL_REL[toKey];
     // GENERAL_REL_DIRECT 只标记马和兵卒的攻击，车炮、将帅由射线检查。
-    const direct = (moverCode & 3) === 3 ? GENERAL_REL_DIRECT : 0;
-    const affected = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
-        (toRel & (GENERAL_REL_LINE | direct));
+    const affected = (fromRel & (openLines | GENERAL_REL_HORSE_LEG)) |
+        (toRel & (openLines | MOVER_CHECK_REL[moverCode]));
     if (affected === 0) {
         if (collectSearchMetrics) perfStats.checkFilterRejects++;
         return false;
@@ -2405,7 +2403,7 @@ const zobristHasher = new ZobristHasher();
 for (let code = 1; code < 16; code++) {
     if (SEARCH_CODE_TO_ZOBRIST[code] < 0) continue;
     for (let sq = 0; sq < REL_SQUARES; sq++) {
-        SEARCH_PIECE_SQUARE[(code * REL_SQUARES + sq) * 3 + 2] =
+        SEARCH_PIECE_SQUARE[(code * REL_SQUARES + sq) * 4 + 2] =
             zobristHasher.hashTableFlat[sq * 14 + SEARCH_CODE_TO_ZOBRIST[code]];
     }
 }
@@ -2440,7 +2438,6 @@ const createPerfStats = () => ({
     leafDirtySlotMax: 0,
     leafAttackedTargets: 0,
     pinChecks: 0,
-    pinCacheHits: 0,
     checkpointAdvances: 0,
     depthMs: {},
     moveOrdering: {
@@ -2558,8 +2555,7 @@ const snapshotPerfStats = () => {
             averageAttackedTargets: perfStats.leafRelationCalls
                 ? Number((perfStats.leafAttackedTargets / perfStats.leafRelationCalls).toFixed(2))
                 : 0,
-            pinChecks: perfStats.pinChecks,
-            pinCacheHits: perfStats.pinCacheHits
+            pinChecks: perfStats.pinChecks
         } : null,
         checkpointAdvances: perfStats.checkpointAdvances,
         depthMs: collectSearchMetrics ? { ...perfStats.depthMs } : null,
@@ -3310,6 +3306,7 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
     let bestEval = maximizing ? -SEARCH_INF : SEARCH_INF;
     let bestMove = 0;
     let legalMovesFound = 0;
+    let ownLines = GENERAL_REL_LINE, enemyLines = GENERAL_REL_LINE;
     const parentPosition = state.netPosition;
     const codes = state.squareCodes;
     for (let moveIndex = 0; ; moveIndex++) {
@@ -3323,6 +3320,12 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
             }
             if (scratchMoveCount === moveCount) break;
             moveCount = scratchMoveCount;
+            if (nextStage === 4) {
+                // 安静着通常要全部试完，将线状况只查一次，供各着共用。
+                const red = currentPlayer === SIDE_RED;
+                ownLines = openGeneralLines(red ? state.redGeneralSq : state.blackGeneralSq, !red);
+                enemyLines = openGeneralLines(red ? state.blackGeneralSq : state.redGeneralSq, red);
+            }
         }
         const move = moves[moveIndex];
         const fromSq = move >>> 7;
@@ -3332,7 +3335,7 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
         const undoCapturedSlot = makeSearchMove(fromSq, toSq, moverCode, capturedCode);
         const checkStart = searchProfile ? performance.now() : 0;
         const receivesCheck = moveReceivesCheck(
-            currentPlayer, fromSq, toSq, false, NO_CHECK_INFO, capturedCode
+            currentPlayer, fromSq, toSq, false, NO_CHECK_INFO, capturedCode, ownLines
         );
         if (searchProfile) perfStats.legalityCheckMs += performance.now() - checkStart;
         if (receivesCheck) {
@@ -3345,7 +3348,7 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
         }
         recordLegalTreeMove(fromSq, toSq, undoCapturedSlot, capturedCode);
         const nextHash = boardHash ^ moveHashDelta;
-        const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode);
+        const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode, enemyLines);
         legalMovesFound++;
         if (collectSearchMetrics) recordFrontierMove(legalMovesFound, moveIndex);
 

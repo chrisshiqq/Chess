@@ -85,7 +85,8 @@ test('leaf horse pairs preserve legs and both palace flags, including single des
     for (const code of [3, 11]) {
         for (let sq = 0; sq < REL_SQUARES; sq++) {
             const word = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
-            assert.equal(word & 65535, SEARCH_HORSE_DEST_OFF[sq]);
+            assert.equal(word & 32767, SEARCH_HORSE_DEST_OFF[sq]);
+            assert.equal((word >>> 15) & 1, code >>> 3);
             assert.equal(word >>> 16, SEARCH_HORSE_DEST_OFF[sq + 1]);
         }
     }
@@ -105,7 +106,8 @@ test('leaf packed short moves preserve every destination, eye and palace flag', 
             let word = LEAF_PIECE_SQUARE[key];
             const start = LEAF_OFF[key], end = LEAF_OFF[key + 1];
             if ((code & 7) === 4) {
-                assert.equal(word & 65535, start);
+                assert.equal(word & 32767, start);
+                assert.equal((word >>> 15) & 1, code >>> 3);
                 assert.equal(word >>> 16, end);
                 for (let i = start; i < end; i++) assert.equal(LEAF_DEST[i] >>> 14, 0);
             } else {
@@ -130,6 +132,7 @@ test('leaf slider keys select the correct line blocks for both colors', () => {
             const r = Math.floor(sq / COLS), c = sq % COLS;
             const word = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
             assert.equal(word & 255, r | (c << 4));
+            assert.equal((word >>> 8) & 1, code >>> 3);
             assert.equal(word & 0xfe00, (c + (cannon ? COLS : 0)) << COLS);
             assert.equal(word >>> 16, (r + (cannon ? ROWS : 0)) << ROWS);
         }

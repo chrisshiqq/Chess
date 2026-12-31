@@ -430,14 +430,14 @@ export const LEAF_HORSE_PAIRS = SEARCH_HORSE_DEST_DATA.map(pair => {
     return pair | (SEARCH_ATTACK_TARGET[d0] << 21) | (flags1 << 23);
 });
 
-// 用棋子码和起点索引叶评估数据。车炮各用 16 位存行、列查表基址。低 8 位另存行列号。
-// 马和象分别存 LEAF_HORSE_PAIRS 和 LEAF_DEST 的首尾下标。象不能过河，不会控制对方九宫。
+// 用棋子码和起点索引叶评估数据。车炮各用 16 位存行、列查表基址，低 8 位另存行列号，第 8 位为颜色。
+// 马和象分别存 LEAF_HORSE_PAIRS 和 LEAF_DEST 的首尾下标，第 15 位为颜色。象不能过河，不会控制对方九宫。
 // 将、士、兵最多四个落点，每字节存格号加一（零表示结束）和九宫标志。
 export const LEAF_PIECE_SQUARE = (() => {
     const words = new Int32Array(16 * REL_SQUARES);
     for (const code of [3, 11]) {
         for (let sq = 0; sq < REL_SQUARES; sq++) {
-            words[code * REL_SQUARES + sq] = SEARCH_HORSE_DEST_OFF[sq] | (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
+            words[code * REL_SQUARES + sq] = SEARCH_HORSE_DEST_OFF[sq] | ((code >>> 3) << 15) | (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
         }
     }
     for (const code of [2, 6, 10, 14]) {
@@ -446,7 +446,7 @@ export const LEAF_PIECE_SQUARE = (() => {
             const cannon = (code >>> 2) & 1;
             const rank = (c + cannon * COLS) * RANK_OCC_COUNT;
             const file = (r + cannon * ROWS) * FILE_OCC_COUNT;
-            words[code * REL_SQUARES + sq] = rank | (file << 16) | r | (c << 4);
+            words[code * REL_SQUARES + sq] = rank | (file << 16) | r | (c << 4) | ((code >>> 3) << 8);
         }
     }
     for (const code of [1, 4, 5, 7, 9, 12, 13, 15]) {
@@ -454,7 +454,7 @@ export const LEAF_PIECE_SQUARE = (() => {
             const key = code * REL_SQUARES + sq;
             const start = LEAF_OFF[key], end = LEAF_OFF[key + 1];
             if ((code & 7) === 4) {
-                words[key] = start | (end << 16);
+                words[key] = start | ((code >>> 3) << 15) | (end << 16);
                 continue;
             }
             let word = 0;

@@ -100,7 +100,7 @@ test('metrics reset per search and profiling also includes counters', () => {
     const leaf = first.leafRelations;
     assert.equal(leaf.calls, first.fastLeafEvalCount);
     assert.ok(leaf.dirtySlotCount > 0 && leaf.maxDirtySlots <= 32);
-    assert.ok(leaf.pinChecks > 0 && leaf.pinCacheHits > 0);
+    assert.ok(leaf.pinChecks > 0);
     assert.ok(first.checkpointAdvances > 0);
     assert.deepEqual(Object.keys(first.depthMs), ['1', '2', '3', '4']);
     assert.equal(leaf.relationMs, 0);

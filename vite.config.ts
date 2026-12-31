@@ -1,6 +1,7 @@
 import path from 'path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { topLevelVar } from './vite.top-level-var';
 
 export default defineConfig(({ command }) => ({
   base: './',
@@ -20,6 +21,7 @@ export default defineConfig(({ command }) => ({
       input: { index: 'index.html', benchmark: 'bench.html' },
     },
   },
+  worker: { plugins: () => [topLevelVar()] },
   plugins: [react()],
   resolve: {
     alias: {
