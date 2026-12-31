@@ -504,3 +504,8 @@ export const rayBlockers = (occupancy, fromSq, lines) => {
     const pair = blockerPairs[(ray >>> 12) & (occ | RAY_DIRECTION_MASK)];
     return pair + ((ray >>> 5) & 127) * 0x101;
 };
+
+// 已知射线和所在行列的占位时直接取两个阻挡，牵制检查可以省去重复的查表。
+export const rayDescriptor = (fromSq, line) => rayDescriptors[(fromSq << 4) | line];
+export const blockersOnRay = (ray, occ) =>
+    blockerPairs[(ray >>> 12) & (occ | RAY_DIRECTION_MASK)] + ((ray >>> 5) & 127) * 0x101;

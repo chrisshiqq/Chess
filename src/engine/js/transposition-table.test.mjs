@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { TT_FLAG_EXACT, TT_FLAG_LOWER, TT_W1_MOVE_SHIFT, TranspositionTable } from './transposition-table.js';
+
+const moveAt = (table, key, check) => {
+    const base = table.retrieve(key, check);
+    return base < 0 ? null : table.data[base + 1] >>> TT_W1_MOVE_SHIFT;
+};
+
+test('entries that share a tag are still told apart by the full check', () => {
+    const table = new TranspositionTable(1024);
+    // 低 7 位相同、其余校验位不同，标签一致。
+    table.store(5, 0x0101, 3, 10, TT_FLAG_EXACT, 77);
+    assert.equal(moveAt(table, 5, 0x0101), 77);
+    assert.equal(moveAt(table, 5, 0x0201), null);
+    assert.equal(moveAt(table, 5, 0x0102), null);
+    assert.equal(moveAt(table, 6, 0x0101), null);
+});
+
+test('a zero check is stored and found like any other', () => {
+    const table = new TranspositionTable(1024);
+    assert.equal(moveAt(table, 0, 0), null);
+    table.store(0, 0, 1, 0, TT_FLAG_EXACT, 9);
+    assert.equal(moveAt(table, 0, 0), 9);
+});
+
+test('a deeper entry of the current search survives a shallower collision', () => {
+    const table = new TranspositionTable(1024);
+    table.store(5, 0x11, 4, 10, TT_FLAG_EXACT, 1);
+    table.store(5, 0x22, 2, 20, TT_FLAG_LOWER, 2);
+    assert.equal(moveAt(table, 5, 0x11), 1);
+    assert.equal(moveAt(table, 5, 0x22), null);
+    table.store(5, 0x22, 4, 20, TT_FLAG_LOWER, 2);
+    assert.equal(moveAt(table, 5, 0x11), null);
+    assert.equal(moveAt(table, 5, 0x22), 2);
+});
+
+test('entries are kept for the next move of the same game and dropped otherwise', () => {
+    const table = new TranspositionTable(1024);
+    table.beginSearch(true, 1, 'game', 0);
+    table.store(5, 0x11, 4, 10, TT_FLAG_EXACT, 1);
+    table.beginSearch(true, 1, 'game', 2);
+    assert.equal(moveAt(table, 5, 0x11), 1);
+    // 历史项不能挡住本次搜索的较浅结果。
+    table.store(5, 0x22, 1, 20, TT_FLAG_LOWER, 2);
+    assert.equal(moveAt(table, 5, 0x22), 2);
+    table.beginSearch(true, 1, 'other', 4);
+    assert.equal(moveAt(table, 5, 0x22), null);
+});

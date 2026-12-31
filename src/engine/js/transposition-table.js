@@ -13,6 +13,9 @@ export const TT_FLAG_UPPER = 2;
 // 两者不重叠：2^22 的表合计 39 位，不同局面撞进同一槽且通过校验的概率是 2^-17。
 const TT_W0_CHECK_MASK = 0x0400FFFF;
 const ttCheckBits = (check) => (check & 0xFFFF) | ((check << 10) & 0x04000000);
+// 每槽另存一个字节的标签，取自校验哈希，零表示空槽。多数查询落空，标签不符即可判定，
+// 不必去访问大得多、几乎总在缓存之外的主表。标签相符时仍以主表的完整校验为准。
+const ttTag = (check) => (check & 0x7F) | 0x80;
 const TT_W0_GEN_SHIFT = 16;
 const TT_W0_GEN_CLEAR = ~0x00FF0000;
 export const TT_W0_FLAG_SHIFT = 24;
@@ -40,6 +43,7 @@ export class TranspositionTable {
         this.lastSearchPly = null;
         this.occupiedApprox = 0;
         this.data = new Int32Array(n << 1);
+        this.tags = new Uint8Array(n);
 
         this.stats = {
             hits: 0,
@@ -74,14 +78,16 @@ export class TranspositionTable {
         this.lastSearchPly = null;
         this.occupiedApprox = 0;
         this.data = new Int32Array(n << 1);
+        this.tags = new Uint8Array(n);
         return true;
     }
 
-    _writeSlot(base, checkBits, gen, flagCode, depth, value, move) {
+    _writeSlot(base, tag, checkBits, gen, flagCode, depth, value, move) {
         const d = depth > TT_DEPTH_MAX ? TT_DEPTH_MAX : (depth < 0 ? 0 : depth);
         let v = value | 0;
         if (v > TT_VALUE_MAX) v = TT_VALUE_MAX;
         else if (v < TT_VALUE_MIN) v = TT_VALUE_MIN;
+        this.tags[base >>> 1] = tag;
         this.data[base] = checkBits
             | (gen << TT_W0_GEN_SHIFT)
             | (flagCode << TT_W0_FLAG_SHIFT)
@@ -91,8 +97,11 @@ export class TranspositionTable {
 
     store(key, check, depth, value, flag, bestMove) {
         const checkBits = ttCheckBits(check);
-        const base = ((key >>> 0) & this.mask) << 1;
-        const word0 = this.data[base];
+        const tag = ttTag(check);
+        const index = key & this.mask;
+        const base = index << 1;
+        // 空槽不必读主表。
+        const word0 = this.tags[index] === 0 ? 0 : this.data[base];
         const gen = this.generation;
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
         const live = this.retainedGenerations === 0
@@ -112,7 +121,7 @@ export class TranspositionTable {
                 this.data[base] = (word0 & TT_W0_GEN_CLEAR) | (gen << TT_W0_GEN_SHIFT);
                 return;
             }
-            this._writeSlot(base, checkBits, gen, flagCode, depth, value, bestMove);
+            this._writeSlot(base, tag, checkBits, gen, flagCode, depth, value, bestMove);
             if (collectSearchMetrics) this.stats.stores++;
             return;
         }
@@ -137,13 +146,18 @@ export class TranspositionTable {
             this.occupiedApprox++;
         }
 
-        this._writeSlot(base, checkBits, gen, flagCode, depth, value, bestMove);
+        this._writeSlot(base, tag, checkBits, gen, flagCode, depth, value, bestMove);
         if (collectSearchMetrics) this.stats.stores++;
     }
 
     // 返回 packed 槽位基址；miss 为 -1。保持纯数值返回，避免热路径写共享对象。
     retrieve(key, check) {
-        const base = ((key >>> 0) & this.mask) << 1;
+        const index = key & this.mask;
+        if (this.tags[index] !== ttTag(check)) {
+            if (collectSearchMetrics) this.stats.misses++;
+            return -1;
+        }
+        const base = index << 1;
         const word0 = this.data[base];
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
         const age = this.retainedGenerations === 0
@@ -177,6 +191,7 @@ export class TranspositionTable {
         if (this.generation === 0) {
             this.generation = 1;
             this.data.fill(0);
+            this.tags.fill(0);
             this.occupiedApprox = 0;
         }
         // Even a large maxAge must not reach across a reset or change of scope.
@@ -184,7 +199,10 @@ export class TranspositionTable {
         this.retainedGenerations = Math.min(this.generation - this.firstGeneration, Math.max(1, maxAge | 0));
         this.reuseScope = reuseScope;
         this.lastSearchPly = searchPly;
-        if (!canRetain) this.occupiedApprox = 0;
+        if (!canRetain) {
+            this.occupiedApprox = 0;
+            this.tags.fill(0);
+        }
         if (collectSearchMetrics) {
             this.stats.clears++;
             if (this.retainedGenerations > 0) {

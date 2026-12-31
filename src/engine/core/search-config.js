@@ -1,3 +1,7 @@
+// 构建产物不带统计代码。这些分支即使从不执行也占用字节码，会推迟 JSC 的优化编译并妨碍内联，d12 慢约 3%～4%。
+// 直接运行源码（测试、scripts/bench-search.mjs）和开发服务器仍可开启统计。
+const DIAGNOSTICS = typeof __SEARCH_DIAGNOSTICS__ === 'undefined' || __SEARCH_DIAGNOSTICS__;
+
 export let searchProfile = false;
 export let collectSearchMetrics = false;
 export let searchLmrMinDepth = 3;
@@ -46,9 +50,9 @@ export const configureSearch = ({
 } = {}) => {
     // JSC 会把从未改写过的模块变量当作常量。值没变就不赋值，对弈时诊断分支和剪枝参数可直接折叠。
     const nextProfile = !!profile;
-    if (searchProfile !== nextProfile) searchProfile = nextProfile;
+    if (DIAGNOSTICS && searchProfile !== nextProfile) searchProfile = nextProfile;
     const nextMetrics = !!metrics || nextProfile;
-    if (collectSearchMetrics !== nextMetrics) collectSearchMetrics = nextMetrics;
+    if (DIAGNOSTICS && collectSearchMetrics !== nextMetrics) collectSearchMetrics = nextMetrics;
     const nextLmrMinDepth = lmrEnabled ? Math.max(2, lmrMinDepth | 0) : LMR_DISABLED_MIN_DEPTH;
     if (searchLmrMinDepth !== nextLmrMinDepth) searchLmrMinDepth = nextLmrMinDepth;
     const nextLmrMinMove = Math.max(2, lmrMinMove | 0);
