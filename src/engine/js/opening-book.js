@@ -12,14 +12,8 @@ import {
  * Opening Book Manager
  */
 export class OpeningBook {
-    book;  // Zobrist hash -> moves
-    hasher;
-    leaperDestinations;
-    enabled;
-    maxPly;  // Maximum ply to use opening book (e.g., 20)
-
     constructor(hasher, leaperDestinations, maxPly = 12) {
-        this.book = new Map();
+        this.book = new Map();  // Zobrist hash -> moves
         this.hasher = hasher;
         this.leaperDestinations = leaperDestinations;
         this.enabled = true;

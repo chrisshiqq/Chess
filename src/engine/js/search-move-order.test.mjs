@@ -143,3 +143,26 @@ test('a red root without its general still has no legal moves', () => {
     assert.equal(result.bestMove, null);
     assert.deepEqual(result.allMovesWithScores, []);
 });
+
+test('mutual cannon checks stop at the repeated position inside a non-best root move', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[1][5] = SEARCH_TYPE.general;
+    board[1][1] = SEARCH_TYPE.horse;
+    board[0][3] = SEARCH_TYPE.cannon;
+    board[9][3] = 8 + SEARCH_TYPE.general;
+    board[2][5] = 8 + SEARCH_TYPE.horse;
+    board[1][0] = 8 + SEARCH_TYPE.cannon;
+    board[2][1] = 8 + SEARCH_TYPE.soldier;
+    // The horses can uncover alternating checks via 10→21, 23→12, 21→10, 12→23.
+    // Analyse every move. In play mode the narrow window cuts off this line early.
+    const engine = createSearchEngine();
+    const result = engine.analysis({
+        board, turn: 'red', depth: 1, exactRootLimit: 0,
+        openingBookEnabled: false, metrics: true, ttReuseScope: null
+    });
+    const horseMove = (10 << 7) | 21;
+    const line = result.allMovesWithScores.find(item => item.move === horseMove);
+    assert.notEqual(result.bestMove, horseMove);
+    assert.equal(line.score, -440);
+    assert.equal(engine.snapshotPerfStats().legalMovesSearched, 40);
+});

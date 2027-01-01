@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { movedHorseOrSoldierChecksKing } from './search.js';
+import { SEARCH_TYPE } from './piece-code.js';
 import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
 import {
     GENERAL_FILE_HIGH, GENERAL_FILE_LOW, GENERAL_RANK_HIGH, GENERAL_RANK_LOW, GENERAL_REL_LINE,
-    GENERAL_REL_DIRECT, GENERAL_REL_HORSE_LEG, HORSE_LEG_INDEX_SHIFT, HORSE_DEST,
-    SEARCH_GENERAL_REL, SEARCH_HORSE_LEG_BY_SOURCE, SEARCH_HORSES_BY_LEG, rayBlockers, rayThreeBlockers
+    GENERAL_REL_DIRECT, GENERAL_REL_HORSE_LEG, HORSE_LEG_INDEX_SHIFT, HORSE_DEST, SOLDIER_DEST,
+    SEARCH_GENERAL_REL, SEARCH_HORSE_CHECKER_DATA, SEARCH_HORSE_CHECKER_OFF, SEARCH_HORSES_BY_LEG,
+    rayBlockers, rayThreeBlockers
 } from './search-lookup.js';
 
 test('ray lookup matches a direct scan for every origin, occupancy and direction mask', () => {
@@ -49,10 +52,16 @@ test('reverse horse-check tables agree with forward moves at every board square'
     for (let king = 0; king < REL_SQUARES; king++) {
         const base = king * REL_SQUARES;
         const horsesByLeg = new Map();
+        const legsBySource = new Int8Array(REL_SQUARES).fill(-1);
+        for (let i = SEARCH_HORSE_CHECKER_OFF[king]; i < SEARCH_HORSE_CHECKER_OFF[king + 1]; i++) {
+            const packed = SEARCH_HORSE_CHECKER_DATA[i];
+            assert.equal(legsBySource[packed & 127], -1);
+            legsBySource[packed & 127] = packed >>> 7;
+        }
         for (let source = 0; source < REL_SQUARES; source++) {
             const move = HORSE_DEST[source].find(({ r, c }) => r * COLS + c === king);
             const leg = move ? move.br * COLS + move.bc : -1;
-            assert.equal(SEARCH_HORSE_LEG_BY_SOURCE[base + source], leg);
+            assert.equal(legsBySource[source], leg);
             if (!move) continue;
             assert.ok(SEARCH_GENERAL_REL[base + source] & GENERAL_REL_DIRECT);
             if (!horsesByLeg.has(leg)) horsesByLeg.set(leg, new Set());
@@ -65,6 +74,29 @@ test('reverse horse-check tables agree with forward moves at every board square'
             assert.equal(rel & GENERAL_REL_DIRECT, 0);
             const pair = SEARCH_HORSES_BY_LEG[king * 4 + (rel >>> HORSE_LEG_INDEX_SHIFT)];
             assert.deepEqual(new Set([pair & 127, pair >>> 7]), horsesByLeg.get(leg));
+        }
+    }
+});
+
+test('direct horse and soldier checks match forward moves on both sides of the river', () => {
+    const codes = new Uint8Array(REL_SQUARES);
+    for (let source = 0; source < REL_SQUARES; source++) {
+        for (let king = 0; king < REL_SQUARES; king++) {
+            const reachesKing = ({ r, c }) => r * COLS + c === king;
+            const horse = HORSE_DEST[source].find(reachesKing);
+            for (const side of [0, 1]) {
+                const horseCode = side * 8 + SEARCH_TYPE.horse;
+                const soldierCode = side * 8 + SEARCH_TYPE.soldier;
+                assert.equal(movedHorseOrSoldierChecksKing(codes, king, source, soldierCode),
+                    SOLDIER_DEST[side][source].some(reachesKing));
+                assert.equal(movedHorseOrSoldierChecksKing(codes, king, source, horseCode), !!horse);
+                if (horse) {
+                    const leg = horse.br * COLS + horse.bc;
+                    codes[leg] = soldierCode;
+                    assert.equal(movedHorseOrSoldierChecksKing(codes, king, source, horseCode), false);
+                    codes[leg] = 0;
+                }
+            }
         }
     }
 });

@@ -189,7 +189,6 @@ export const GENERAL_REL_HORSE_LEG = 32;
 export const GENERAL_REL_NEAR = GENERAL_REL_DIRECT | GENERAL_REL_HORSE_LEG;
 export const HORSE_LEG_INDEX_SHIFT = 6;
 export const SEARCH_GENERAL_REL = new Uint8Array(REL_SQUARES * REL_SQUARES);
-export const SEARCH_HORSE_LEG_BY_SOURCE = new Int8Array(REL_SQUARES * REL_SQUARES).fill(-1);
 export const SEARCH_HORSES_BY_LEG = new Uint16Array(REL_SQUARES * 4);
 // 数值安全只查询对方将所在九宫的空格。
 // bit 0: red attack is relevant (black palace); bit 1: black attack is relevant (red palace).
@@ -221,7 +220,6 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
                 const legSq = legR * 9 + legC;
                 horseCheckerWords.push((legSq << 7) | horseSq);
                 SEARCH_GENERAL_REL[base + horseSq] |= GENERAL_REL_DIRECT;
-                SEARCH_HORSE_LEG_BY_SOURCE[base + horseSq] = legSq;
                 const quadrant = (legR > r ? 2 : 0) + (legC > c ? 1 : 0);
                 const index = sq * 4 + quadrant;
                 // 边线可能只有一个马位，此时两个字段都指向它。格 0 也是有效马位。
