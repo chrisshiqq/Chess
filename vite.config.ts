@@ -17,9 +17,6 @@ export default defineConfig(({ command }) => ({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    rollupOptions: {
-      input: { index: 'index.html', benchmark: 'bench.html' },
-    },
   },
   worker: { plugins: () => [topLevelVar()] },
   plugins: [react()],

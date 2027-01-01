@@ -553,9 +553,9 @@ const App: React.FC = () => {
     const aiSearchCleanupRef = useRef<(() => void) | null>(null);
     const aiSearchAbortRef = useRef<{ gameId: number; aborted: boolean } | null>(null);
 
-    const [playDepth, setPlayDepth] = useState<number>(10);
+    const [playDepth, setPlayDepth] = useState<number>(12);
     const [analysisDepth, setAnalysisDepth] = useState<number>(10);
-    const [analysisScale, setAnalysisScale] = useState<number>(20);
+    const [analysisScale, setAnalysisScale] = useState<number>(50);
     const [lmrEnabled, setLmrEnabled] = useState<boolean>(true);
     const [lastSearchBench, setLastSearchBench] = useState<SearchBench | null>(null);
     // 隐藏最优着法
