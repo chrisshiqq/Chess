@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
 import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
-import { activePieceStateFor, getValidMovesFromSq, runWithPieceState } from './search.js';
+import {
+    VAR_GENERALS, VAR_NULL_MATERIAL, VAR_RED_SLOTS, VAR_SLIDERS,
+    activePieceStateFor, getValidMovesFromSq, runWithPieceState
+} from './search.js';
 
 test('piece type masks include slot 31 and reset when loading a different root', () => {
     const sparse = Array.from({ length: 10 }, () => Array(9).fill(0));
@@ -11,16 +14,16 @@ test('piece type masks include slot 31 and reset when loading a different root',
     for (const board of [createInitialSearchBoard(), sparse]) {
         runWithPieceState(board, () => {
             const state = activePieceStateFor(board);
-            const { typeSlots, redSlots } = state;
+            const { typeSlots, vars } = state;
             const expected = new Int32Array(8);
             board.flat().forEach((code, sq) => {
                 if (code) expected[code & 7] |= 1 << state.squareToSlot[sq];
             });
             assert.deepEqual(typeSlots, expected);
-            assert.equal(typeSlots[SEARCH_TYPE.chariot] & ~redSlots, board === sparse ? 0 : (1 << 23) | (1 << 31));
-            assert.equal(state.sliderMask, typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon]);
-            assert.equal(state.nullMoveMaterialMask, state.sliderMask | typeSlots[SEARCH_TYPE.horse]);
-            assert.equal(state.generalSlotMask, typeSlots[SEARCH_TYPE.general]);
+            assert.equal(typeSlots[SEARCH_TYPE.chariot] & ~vars[VAR_RED_SLOTS], board === sparse ? 0 : (1 << 23) | (1 << 31));
+            assert.equal(vars[VAR_SLIDERS], typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon]);
+            assert.equal(vars[VAR_NULL_MATERIAL], vars[VAR_SLIDERS] | typeSlots[SEARCH_TYPE.horse]);
+            assert.equal(vars[VAR_GENERALS], typeSlots[SEARCH_TYPE.general]);
         });
     }
 });
@@ -64,6 +67,31 @@ test('capture and quiet probes restore the parent position for both colors', () 
             assert.deepEqual(state, before);
         }
     });
+});
+
+test('every search iteration restores the complete root position for both colors', () => {
+    const attack = createInitialSearchBoard();
+    // A cannon already over the river adds checks, evasions and captures of slot 31.
+    attack[9][7] = attack[2][7];
+    attack[2][7] = 0;
+    for (const board of [createInitialSearchBoard(), attack]) {
+        for (const turn of ['red', 'black']) {
+            const engine = createSearchEngine();
+            const snapshots = [];
+            engine.play({
+                board, turn, depth: 6, openingBookEnabled: false, ttReuseScope: null,
+                progress: ({ phase }) => {
+                    if (phase !== 'start' && phase !== 'depth') return;
+                    const state = structuredClone(activePieceStateFor(board));
+                    // Scratch masks after the position itself may change between iterations.
+                    state.vars = state.vars.slice(0, 7);
+                    snapshots.push(state);
+                }
+            });
+            assert.equal(snapshots.length, 7);
+            for (const state of snapshots) assert.deepEqual(state, snapshots[0]);
+        }
+    }
 });
 
 test('staged move ordering preserves the opening search tree at depth six', () => {

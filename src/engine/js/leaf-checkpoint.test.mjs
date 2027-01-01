@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createSearchEngine } from '../core/search-engine.js';
 import { addLeafWatches, frameWatches } from './leaf-checkpoint.js';
 import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
-import { activePieceStateFor } from './search.js';
+import { VAR_GENERALS, VAR_RED_SLOTS, activePieceStateFor } from './search.js';
 import { HORSE_DEST } from './search-lookup.js';
 
 function watches(code, from, blockers) {
@@ -103,8 +103,8 @@ test('leaf color and general masks follow the root after switching boards', () =
             if (code < 8) reds |= 1 << slot;
             if ((code & 7) === SEARCH_TYPE.general) generals |= 1 << slot;
         }
-        assert.equal(root.redSlots, reds);
-        assert.equal(root.generalSlotMask, generals);
+        assert.equal(root.vars[VAR_RED_SLOTS], reds);
+        assert.equal(root.vars[VAR_GENERALS], generals);
         // Reference results with side-aware threats, including slot 31.
         assert.deepEqual([result.bestMove, result.bestMoveScore, engine.snapshotPerfStats().alphaBetaCalls],
             board === sparse ? [7993, 100002, 432] : [2454, 17, 2707]);

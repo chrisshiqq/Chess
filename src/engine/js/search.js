@@ -73,11 +73,16 @@ import {
     TT_FLAG_LOWER,
     TT_FLAG_UPPER,
     TT_W0_FLAG_SHIFT,
+    TT_KEY_BITS,
+    TT_W0_CHECK_MASK,
     TT_W0_DEPTH_SHIFT,
     TT_W1_MOVE_SHIFT
 } from './transposition-table.js';
 
 const MOVE_TO_MASK = 0x7f;
+// V8 把 64 字节以内的类型化数组放在自己的堆里，地址会随垃圾回收移动，优化代码每次都要重新取。
+// 先建 ArrayBuffer 再建视图，地址就固定，可以当作常量。
+const fixedArray = (Type, length) => new Type(new ArrayBuffer(length * Type.BYTES_PER_ELEMENT));
 const encodeMove = (from, to) => ((from.r * COLS + from.c) << 7) | (to.r * COLS + to.c);
 
 // 将军：仅作小额先手加分，禁止按将/帅材料值(10000)计入威胁/SEE
@@ -130,7 +135,7 @@ const SEARCH_POSITION_VALUES = Array.from({ length: 16 }, () => new Int16Array(9
 })();
 
 // 每方用 32 位掩码记录打到对方九宫的空格，bit = sq & 31。
-const scratchLeafPalaceAttack = new Int32Array(2);
+const scratchLeafPalaceAttack = fixedArray(Int32Array, 2);
 // Packed destinations/rays and inlined relation writes for search leaves.
 // 搜索期间维护紧凑棋子表，避免叶评估/着法准备反复扫描 10x9 对象棋盘。
 // 仅基准诊断开启：额外 performance.now 会影响绝对耗时，正式对弈保持关闭。
@@ -158,21 +163,17 @@ const leafMobility = new Int32Array(LEAF_PLY_LIMIT);
 // 一帧 32 个 Uint8 机动值，可按 8 个字复制，不创建临时视图。
 const mobilityWords = new Int32Array(frameMobility.buffer);
 const leafFrameAtPly = new Uint8Array(LEAF_PLY_LIMIT);
-let scratchLeafPalaceSources = 0;
 let leafPly = -1; // Active only during searches using incremental leaf relations.
-const scratchPinRank = new Int8Array(32);
-const scratchPinFile = new Int8Array(32);
-const scratchPinOnlySq = new Int8Array(32);
-const scratchLeafTotals = new Int32Array(6);
-let scratchLeafAttackedTargetMask = 0;
-// 最近一次未命中评估缓存的叶节点中，仍可沿用检查点关系的来源。仅在 leafRelationScratchFresh 时读取。
-let scratchLeafKeep = 0;
-const scratchOwnScanSlots = new Uint8Array(32);
+const scratchPinRank = fixedArray(Int8Array, 32);
+const scratchPinFile = fixedArray(Int8Array, 32);
+const scratchPinOnlySq = fixedArray(Int8Array, 32);
+const scratchLeafTotals = fixedArray(Int32Array, 6);
+const scratchOwnScanSlots = fixedArray(Uint8Array, 32);
 
 let activeSearchPieceState = null;
 let activeSearchInitiator = SIDE_RED;
 // 每次开搜时，按行棋方预计算评估缓存键的固定部分。
-const evalKeyBySide = new Int32Array(2);
+const evalKeyBySide = fixedArray(Int32Array, 2);
 
 const SEARCH_MATERIAL_VALUES = {
     early: new Int16Array([0, 10000, 900, 400, 200, 200, 450, 100]),
@@ -215,7 +216,18 @@ for (let code = 1; code < 16; code++) {
 // 搜索和点棋共用这一份局面。对象和其中的数组从不替换，JSC 可以把它们的地址、长度当作常量，
 // 热路径不必反复检查类型、加载指针。
 const occupancy = new Uint16Array(ROWS + COLS);
+// 局面的哈希、槽位掩码和累加值都放在这里。Chrome 和 Edge 的 V8 只有 31 位小整数，
+// 这些 32 位的值若存进对象字段、模块变量，或作为参数、返回值跨函数传递，超出范围就要新建堆对象，
+// d12 因此慢约 11%。类型化数组读写的是原始整数，不产生垃圾。Node 的小整数是 32 位，测不出这个差别。
+const VAR_ALIVE = 0, VAR_RED_SLOTS = 1, VAR_SLIDERS = 2, VAR_GENERALS = 3, VAR_NULL_MATERIAL = 4;
+const VAR_MATERIAL = 5, VAR_POSITION = 6, VAR_HASH = 7, VAR_VERIFY = 8;
+// 最近一次未命中评估缓存的叶节点：沿用检查点关系的来源、受攻目标。仅在 leafRelationScratchFresh 时读取。
+const VAR_LEAF_KEEP = 9, VAR_LEAF_TARGETS = 10;
+// 函数之间传递的掩码：静搜要生成吃子的目标、交换计算刚取走的子、控制九宫的来源。
+const VAR_CAPTURE_TARGETS = 11, VAR_SEE_TAKEN = 12, VAR_PALACE_SOURCES = 13;
+const searchVars = new Int32Array(32);
 const searchState = {
+    vars: searchVars,
     board: null,
     // 行首或列首 + REL_SQUARES 均落到后半段，始终读到 LEAF_NO_SLOT。
     squareToSlot: new Int8Array(REL_SQUARES * 2),
@@ -226,28 +238,20 @@ const searchState = {
     occupancy,
     rowOccupancy: occupancy.subarray(0, ROWS),
     colOccupancy: occupancy.subarray(ROWS),
-    slotCodes: new Uint8Array(32),
-    slotMaterial: new Int16Array(32),
+    slotCodes: fixedArray(Uint8Array, 32),
+    slotMaterial: fixedArray(Int16Array, 32),
     // 无守子受攻的威胁值等于吃掉该子时的子力增量。红方视角下红子为负，黑子为正。
-    unguardedThreat: new Int16Array(32),
+    unguardedThreat: fixedArray(Int16Array, 32),
     // 单攻时按攻击位的前导零数反向排表，查表可直接用 Math.clz32(attacks)。
     singleThreat: new Int16Array(32 * 32),
-    slotToSquare: new Uint8Array(32),
+    slotToSquare: fixedArray(Uint8Array, 32),
     // 各子在当前位置的叶评估查表字，随走子更新。叶评估每个局面平均重算 5 到 6 个子，不必每次反查。
-    slotWord: new Int32Array(32),
+    slotWord: fixedArray(Int32Array, 32),
     // 每种棋子的槽位在一次搜索中固定。吃子、撤销只翻转 alive 中的一位。
-    typeSlots: new Int32Array(8),
-    redSlots: 0,
-    alive: 0,
-    nullMoveMaterialMask: 0,
-    sliderMask: 0,
-    generalSlotMask: 0,
-    materialValues: new Int16Array(8),
-    netMaterial: 0,
-    netPosition: 0,
+    typeSlots: fixedArray(Int32Array, 8),
+    materialValues: fixedArray(Int16Array, 8),
     redGeneralSq: -1,
     blackGeneralSq: -1,
-    evalVerificationHash: 0,
     slotCount: 0
 };
 
@@ -319,16 +323,16 @@ const loadSearchPieceState = (board, gameStage = 'mid') => {
         }
     }
     state.board = board;
-    state.redSlots = redSlots;
-    state.alive = alive;
-    state.sliderMask = typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon];
-    state.nullMoveMaterialMask = state.sliderMask | typeSlots[SEARCH_TYPE.horse];
-    state.generalSlotMask = typeSlots[SEARCH_TYPE.general];
-    state.netMaterial = netMaterial;
-    state.netPosition = netPosition;
+    searchVars[VAR_RED_SLOTS] = redSlots;
+    searchVars[VAR_ALIVE] = alive;
+    searchVars[VAR_SLIDERS] = typeSlots[SEARCH_TYPE.chariot] | typeSlots[SEARCH_TYPE.cannon];
+    searchVars[VAR_NULL_MATERIAL] = searchVars[VAR_SLIDERS] | typeSlots[SEARCH_TYPE.horse];
+    searchVars[VAR_GENERALS] = typeSlots[SEARCH_TYPE.general];
+    searchVars[VAR_MATERIAL] = netMaterial;
+    searchVars[VAR_POSITION] = netPosition;
     state.redGeneralSq = redGeneralSq;
     state.blackGeneralSq = blackGeneralSq;
-    state.evalVerificationHash = evalVerificationHash;
+    searchVars[VAR_VERIFY] = evalVerificationHash;
     state.slotCount = slotCount;
     return state;
 };
@@ -370,8 +374,6 @@ const runWithPieceState = (board, fn) => {
     return result;
 };
 
-// 主搜和静搜在确认走子合法后读取本步的哈希增量，递归前就保存子局面的完整哈希。
-let moveHashDelta = 0;
 
 // 位 0..3 和 4..8 存行、列在 occupancy 中的下标，位 9..17 和 18..27 存各自的翻转掩码。
 const SQUARE_OCCUPANCY = Int32Array.from(SQ_ROW, (r, sq) =>
@@ -396,12 +398,12 @@ const makeSearchMove = (fromSq, toSq, moverCode, capturedCode) => {
     let verifyDelta = pieces[moverFrom] ^ pieces[moverTo];
     let positionDelta = pieces[moverTo + 1] - pieces[moverFrom + 1];
     if (capturedSlot >= 0) {
-        state.alive ^= 1 << capturedSlot;
+        searchVars[VAR_ALIVE] ^= 1 << capturedSlot;
         const capturedAt = (capturedCode * REL_SQUARES + toSq) * 4;
         hashDelta ^= pieces[capturedAt + 2];
         verifyDelta ^= pieces[capturedAt];
         positionDelta -= pieces[capturedAt + 1];
-        state.netMaterial += state.unguardedThreat[capturedSlot];
+        searchVars[VAR_MATERIAL] += state.unguardedThreat[capturedSlot];
         if ((capturedCode & 7) === 1) {
             if (capturedCode < 8) state.redGeneralSq = -1;
             else state.blackGeneralSq = -1;
@@ -411,8 +413,9 @@ const makeSearchMove = (fromSq, toSq, moverCode, capturedCode) => {
         occupancy[dst & 15] ^= (dst >>> 9) & 511;
         occupancy[(dst >>> 4) & 31] ^= dst >>> 18;
     }
-    state.evalVerificationHash ^= verifyDelta;
-    state.netPosition += positionDelta;
+    searchVars[VAR_HASH] ^= hashDelta;
+    searchVars[VAR_VERIFY] ^= verifyDelta;
+    searchVars[VAR_POSITION] += positionDelta;
     state.slotToSquare[moverSlot] = toSq;
     state.slotWord[moverSlot] = pieces[moverTo + 3];
     squareToSlot[fromSq] = -1;
@@ -423,12 +426,11 @@ const makeSearchMove = (fromSq, toSq, moverCode, capturedCode) => {
         if (moverCode < 8) state.redGeneralSq = toSq;
         else state.blackGeneralSq = toSq;
     }
-    moveHashDelta = hashDelta;
     return capturedSlot;
 };
 
 const unmakeSearchMove = (
-    fromSq, toSq, capturedSlot, moverCode, capturedCode, parentVerifyHash, parentPosition
+    fromSq, toSq, capturedSlot, moverCode, capturedCode
 ) => {
     const state = searchState;
     const pieces = SEARCH_PIECE_SQUARE;
@@ -438,12 +440,9 @@ const unmakeSearchMove = (
     const src = SQUARE_OCCUPANCY[fromSq];
     occupancy[src & 15] ^= (src >>> 9) & 511;
     occupancy[(src >>> 4) & 31] ^= src >>> 18;
-    // 同一父局面的各着法共用原校验哈希和位置分，撤销时不再反查棋子位置表。
-    state.evalVerificationHash = parentVerifyHash;
-    state.netPosition = parentPosition;
     if (capturedSlot >= 0) {
-        state.alive ^= 1 << capturedSlot;
-        state.netMaterial -= state.unguardedThreat[capturedSlot];
+        searchVars[VAR_ALIVE] ^= 1 << capturedSlot;
+        searchVars[VAR_MATERIAL] -= state.unguardedThreat[capturedSlot];
         if ((capturedCode & 7) === 1) {
             if (capturedCode < 8) state.redGeneralSq = toSq;
             else state.blackGeneralSq = toSq;
@@ -662,8 +661,9 @@ const filterLegalMoves = (fromSq, color, destSquares, destCount, wasInCheck, che
     validMoves.length = 0;
     const state = searchState;
     const moverCode = state.squareCodes[fromSq];
-    const parentVerifyHash = state.evalVerificationHash;
-    const parentPosition = state.netPosition;
+    const boardHash = searchVars[VAR_HASH];
+    const parentVerifyHash = searchVars[VAR_VERIFY];
+    const parentPosition = searchVars[VAR_POSITION];
     for (let i = 0; i < destCount; i++) {
         const toSq = destSquares[i];
         const capturedCode = state.squareCodes[toSq];
@@ -672,9 +672,11 @@ const filterLegalMoves = (fromSq, color, destSquares, destCount, wasInCheck, che
             color, fromSq, toSq, wasInCheck, checkInfo ?? NO_CHECK_INFO, 0
         );
         unmakeSearchMove(
-            fromSq, toSq, undoCapturedSlot,
-            moverCode, capturedCode, parentVerifyHash, parentPosition
+            fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
         );
+        searchVars[VAR_HASH] = boardHash;
+        searchVars[VAR_VERIFY] = parentVerifyHash;
+        searchVars[VAR_POSITION] = parentPosition;
         if (!illegal) validMoves.push(toSq);
     }
     return validMoves;
@@ -804,15 +806,17 @@ const PIN_GUARD_RAY = Int32Array.from(PIN_GUARD_GEOMETRY, (geometry, index) => {
     return dir ? rayDescriptor(index % REL_SQUARES, 1 << (dir - 1)) : 0;
 });
 // 能构成直线牵制的外侧子：第一子是车、炮、将，或第二子是炮（下标加 16）。红子记 1，黑子记 2。
-const LINE_PINNER = new Uint8Array(32);
+const LINE_PINNER = fixedArray(Uint8Array, 32);
 for (const color of [0, 8]) {
     for (const type of [1, 2, 6]) LINE_PINNER[color + type] = color ? 2 : 1;
     LINE_PINNER[16 + color + 6] = color ? 2 : 1;
 }
 
 // 各兵种走到落点后能直接产生将军的关系。
-const MOVER_CHECK_REL = Uint8Array.from({ length: 16 }, (_, code) =>
-    LINE_PINNER[code] ? GENERAL_REL_LINE : (code & 3) === 3 ? GENERAL_REL_DIRECT : 0);
+const MOVER_CHECK_REL = fixedArray(Uint8Array, 16);
+for (let code = 0; code < 16; code++) {
+    MOVER_CHECK_REL[code] = LINE_PINNER[code] ? GENERAL_REL_LINE : (code & 3) === 3 ? GENERAL_REL_DIRECT : 0;
+}
 
 // 只检查一个存活的非将帅守子。若被牵制，记录它仍能保护的方向或格子。
 const isPinnedGuard = (slot, ownRed) => {
@@ -876,14 +880,13 @@ const checkGuardRay = (slot, ownRed, index, ray, sq) => {
 };
 
 const collectPinnedGuardSlots = (interest = 0xffffffff) => {
-    const state = searchState;
-    let guards = interest & state.alive & ~state.generalSlotMask;
+    let guards = interest & searchVars[VAR_ALIVE] & ~searchVars[VAR_GENERALS];
     let pins = 0;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
         const bit = 1 << slot;
         guards ^= bit;
-        if (isPinnedGuard(slot, (state.redSlots & bit) !== 0)) pins |= bit;
+        if (isPinnedGuard(slot, (searchVars[VAR_RED_SLOTS] & bit) !== 0)) pins |= bit;
     }
     return pins >>> 0;
 };
@@ -920,7 +923,7 @@ const snapshotLeafWeights = () => {
 // 占位格必为活子。对方棋子不推进写指针，下一项会覆盖它。
 const collectOwnSlotsInScanOrder = (isRed) => {
     const state = searchState;
-    const own = isRed ? state.redSlots : ~state.redSlots;
+    const own = isRed ? searchVars[VAR_RED_SLOTS] : ~searchVars[VAR_RED_SLOTS];
     let n = 0;
     for (let i = 0; i < ROWS; i++) {
         const r = isRed ? i : ROWS - 1 - i;
@@ -1068,8 +1071,8 @@ const generateCheckEvasions = (moves, currentPlayer, checkInfo) => {
             unrestricted |= 1 << pieceState.squareToSlot[checkInfo.leg[i]];
         }
     }
-    const own = isRed ? pieceState.redSlots : ~pieceState.redSlots;
-    const candidates = (sources | unrestricted) & pieceState.alive & own;
+    const own = isRed ? searchVars[VAR_RED_SLOTS] : ~searchVars[VAR_RED_SLOTS];
+    const candidates = (sources | unrestricted) & searchVars[VAR_ALIVE] & own;
     const n = collectSlotsInScanOrder(isRed, candidates);
     scratchMoveCount = 0;
     for (let i = 0; i < n; i++) {
@@ -1083,8 +1086,9 @@ const generateCheckEvasions = (moves, currentPlayer, checkInfo) => {
 const appendLegalEvasions = (out, color, checkInfo) => {
     const pieceState = searchState;
     const encoded = scratchLegalEncoded;
-    const parentVerifyHash = pieceState.evalVerificationHash;
-    const parentPosition = pieceState.netPosition;
+    const boardHash = searchVars[VAR_HASH];
+    const parentVerifyHash = searchVars[VAR_VERIFY];
+    const parentPosition = searchVars[VAR_POSITION];
     const count = generateCheckEvasions(encoded, color, checkInfo);
     for (let i = 0; i < count; i++) {
         const move = encoded[i];
@@ -1097,23 +1101,24 @@ const appendLegalEvasions = (out, color, checkInfo) => {
             color, fromSq, toSq, true, checkInfo, 0
         );
         unmakeSearchMove(
-            fromSq, toSq, undoCapturedSlot,
-            moverCode, capturedCode, parentVerifyHash, parentPosition
+            fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
         );
+        searchVars[VAR_HASH] = boardHash;
+        searchVars[VAR_VERIFY] = parentVerifyHash;
+        searchVars[VAR_POSITION] = parentPosition;
         if (!unsafe) out.push(move);
     }
 };
 
 // 检查点上有吃子的棋子和之后变脏的棋子，才可能在当前局面吃子。
 const captureSourceMask = (isRed) => {
-    const state = searchState;
-    const alive = state.alive & (isRed ? state.redSlots : ~state.redSlots);
+    const alive = searchVars[VAR_ALIVE] & (isRed ? searchVars[VAR_RED_SLOTS] : ~searchVars[VAR_RED_SLOTS]);
     if (leafPly < 0 || leafPly >= LEAF_PLY_LIMIT) return alive;
     return alive & (leafDirtySlots[leafPly] | frameCaptureSources[leafFrameAtPly[leafPly]]);
 };
 
-const candidateSlots = new Uint8Array(32);
-const candidateKeys = new Uint8Array(32);
+const candidateSlots = fixedArray(Uint8Array, 32);
+const candidateKeys = fixedArray(Uint8Array, 32);
 const blackScanOrder = Uint8Array.from(SQ_ROW, (r, sq) => (ROWS - 1 - r) * COLS + SQ_COL[sq]);
 
 // 应将沿用原棋盘扫描顺序：红方从小行号开始，黑方从大行号开始，均按列升序。
@@ -1121,9 +1126,8 @@ const collectSlotsInScanOrder = (isRed, candidates) => {
     const state = searchState;
     let n = 0;
     while (candidates) {
-        const bit = candidates & -candidates;
-        candidates ^= bit;
-        const slot = 31 - Math.clz32(bit);
+        const slot = 31 - Math.clz32(candidates);
+        candidates ^= 1 << slot;
         const sq = state.slotToSquare[slot];
         const key = isRed ? sq : blackScanOrder[sq];
         let i = n++;
@@ -1139,16 +1143,16 @@ const collectSlotsInScanOrder = (isRed, candidates) => {
 };
 
 // 分阶段搜索复用叶评估的射线和短步表。保留扫描及方向顺序，保证同分时的稳定排序。
-const appendCaptures = (moves, end, isRed, candidates) => {
+const appendCaptures = (moves, end, isRed) => {
+    let candidates = captureSourceMask(isRed);
     const state = searchState;
     const codes = state.squareCodes;
     // 目标码 1..7 为红、9..15 为黑。黑方吃子时加 7 即可从第 3 位读出敌我，
     // 空格和射线哨兵的编码均为零，不推进写指针。无效着由下一次写入覆盖。
     const bias = isRed ? 0 : 7;
     while (candidates) {
-        const bit = candidates & -candidates;
-        candidates ^= bit;
-        const slot = 31 - Math.clz32(bit);
+        const slot = 31 - Math.clz32(candidates);
+        candidates ^= 1 << slot;
         const from = state.slotToSquare[slot];
         const code = state.slotCodes[slot];
         const prefix = from << 7;
@@ -1217,8 +1221,7 @@ const appendQuiets = (moves, end, slots, n) => {
 const stagedCaptureKeys = new Float64Array(MOVE_LIST_CAPACITY);
 const appendStagedCaptures = (moves, start, isRed) => {
     const state = searchState;
-    const candidates = captureSourceMask(isRed);
-    const end = appendCaptures(moves, start, isRed, candidates);
+    const end = appendCaptures(moves, start, isRed);
     // 前缀至多一条 TT 着可能也是吃子，两条杀手着都经过空着验证。
     const special = start > 0 ? moves[0] : -1;
     if (end <= start + 1) {
@@ -1382,7 +1385,7 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
     const frameSlots = frame * 32;
     const pieceState = searchState;
     const squareToSlot = pieceState.squareToSlot;
-    const redSlots = pieceState.redSlots;
+    const redSlots = searchVars[VAR_RED_SLOTS];
     const slotWord = pieceState.slotWord;
     const rowOccupancy = pieceState.rowOccupancy;
     const colOccupancy = pieceState.colOccupancy;
@@ -1398,7 +1401,7 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
     let palaceSources = 0;
 
     // 车炮的行列索引基址已按起点存好，低位留给对应行列的占位掩码。
-    let sliders = sourceMask & pieceState.sliderMask;
+    let sliders = sourceMask & searchVars[VAR_SLIDERS];
     sourceMask ^= sliders;
     while (sliders) {
         const slot = 31 - Math.clz32(sliders);
@@ -1518,188 +1521,21 @@ const buildLeafContributions = (sourceMask, baseFrame, frame) => {
             palaceSources |= bit;
         }
     }
-    scratchLeafPalaceSources = palaceSources;
+    searchVars[VAR_PALACE_SOURCES] = palaceSources;
     scratchLeafTotals[2] = redMobility;
     scratchLeafTotals[5] = blackMobility;
-};
-
-// 叶评估直接累加保留来源和脏子贡献，不回写检查点。脏子的攻守计算与 buildLeafContributions 同步。
-const sumLeafContributions = (sourceMask, baseFrame, mobility, keep) => {
-    const baseSlots = baseFrame * 32;
-    const pieceState = searchState;
-    const squareToSlot = pieceState.squareToSlot;
-    const redSlots = pieceState.redSlots;
-    const slotWord = pieceState.slotWord;
-    const rowOccupancy = pieceState.rowOccupancy;
-    const colOccupancy = pieceState.colOccupancy;
-    const relations = scratchSourceBuffer;
-    const attacks = pieceState.attackBits;
-    // 每次清零 32 个来源掩码。两端的哨兵从不参与结算。
-    const pairs = scratchLeafRelationPairs;
-    pairs[0] = 0; pairs[1] = 0; pairs[2] = 0; pairs[3] = 0;
-    pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
-    pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
-    pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
-    // 父帧保留的机动力已排除被吃的子，只需再加脏子的差值。
-    let redMobility = mobility & 0xffff;
-    let blackMobility = mobility >>> 16;
-    let redPalace = 0;
-    let blackPalace = 0;
-    let palaceSources = keep & framePalaceSources[baseFrame];
-    while (palaceSources) {
-        const slot = 31 - Math.clz32(palaceSources);
-        palaceSources ^= 1 << slot;
-        if (redSlots & (1 << slot)) redPalace |= framePalace[baseSlots + slot];
-        else blackPalace |= framePalace[baseSlots + slot];
-    }
-    let attackedTargetMask = 0;
-
-    // 车炮的行列索引基址已按起点存好，低位留给对应行列的占位掩码。
-    let sliders = sourceMask & pieceState.sliderMask;
-    sourceMask ^= sliders;
-    while (sliders) {
-        const slot = 31 - Math.clz32(sliders);
-        const bit = 1 << slot;
-        sliders ^= bit;
-        const lineBase = slotWord[slot];
-        const color = (lineBase >>> 8) & 1;
-        const side = 1 + color * LEAF_SIDE_STRIDE;
-        const r = lineBase & 15, c = (lineBase >>> 4) & 15;
-        const rankLine = RANK_LINES[(lineBase & 0xfe00) | rowOccupancy[r]];
-        const fileLine = FILE_LINES[(lineBase >>> 16) | colOccupancy[c]];
-        // 机动力只占 4 位。行列合计最多 17，分别屏蔽低位后相加，避免目标偏移进位。
-        const mobilityValue = ((rankLine & 0x3c000) + (fileLine & 0x3c000)) >>> 14;
-        const rowBase = r * COLS;
-        const t0 = squareToSlot[rowBase + (rankLine & 127)];
-        const t1 = squareToSlot[rowBase + ((rankLine >>> 7) & 127)];
-        const t2 = squareToSlot[c + (fileLine & 127)];
-        const t3 = squareToSlot[c + ((fileLine >>> 7) & 127)];
-        relations[2 + t0] |= bit;
-        relations[2 + t1] |= bit;
-        relations[2 + t2] |= bit;
-        relations[2 + t3] |= bit;
-        attackedTargetMask |= attacks[side + t0] | attacks[side + t1] | attacks[side + t2] | attacks[side + t3];
-        // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
-        const fileBits = (fileLine >>> (25 - color * 7)) & 7;
-        const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
-            LEAF_FILE_PALACE[(color * COLS + c) * 8 + fileBits];
-        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
-        if (color === 0) {
-            redMobility += mobilityDelta;
-            redPalace |= palace;
-        } else {
-            blackMobility += mobilityDelta;
-            blackPalace |= palace;
-        }
-    }
-    // sourceMask 已排除被吃的子。每条马腿只查一次，边线可能只有一个落点。
-    let horses = sourceMask & pieceState.typeSlots[SEARCH_TYPE.horse];
-    sourceMask ^= horses;
-    while (horses) {
-        const slot = 31 - Math.clz32(horses);
-        const bit = 1 << slot;
-        horses ^= bit;
-        const word = slotWord[slot];
-        const color = (word >>> 15) & 1;
-        const side = 1 + color * LEAF_SIDE_STRIDE;
-        let palace = 0, mobilityValue = 0;
-        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
-            const pair = LEAF_HORSE_PAIRS[i];
-            if (squareToSlot[pair & 127] >= 0) continue;
-            const d0 = (pair >>> 7) & 127;
-            const t0 = squareToSlot[d0];
-            const empty0 = t0 >>> 31;
-            mobilityValue += empty0;
-            palace |= (empty0 & (pair >>> (21 + color))) << (d0 & 31);
-            relations[2 + t0] |= bit;
-            attackedTargetMask |= attacks[side + t0];
-
-            // 边线缺少第二个落点时，127 指向无目标哨兵，不计机动力或攻防。
-            const d1 = (pair >>> 14) & 127;
-            const t1 = squareToSlot[d1];
-            const empty1 = t1 >>> 31;
-            mobilityValue += empty1;
-            palace |= (empty1 & (pair >>> (23 + color))) << (d1 & 31);
-            relations[2 + t1] |= bit;
-            attackedTargetMask |= attacks[side + t1];
-        }
-        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
-        if (color === 0) {
-            redMobility += mobilityDelta;
-            redPalace |= palace;
-        } else {
-            blackMobility += mobilityDelta;
-            blackPalace |= palace;
-        }
-    }
-    // 象眼与落点同时查表。象不过河，九宫贡献恒为零。
-    let elephants = sourceMask & pieceState.typeSlots[SEARCH_TYPE.elephant];
-    sourceMask ^= elephants;
-    while (elephants) {
-        const slot = 31 - Math.clz32(elephants);
-        const bit = 1 << slot;
-        elephants ^= bit;
-        const word = slotWord[slot];
-        const color = (word >>> 15) & 1;
-        const side = 1 + color * LEAF_SIDE_STRIDE;
-        let mobilityValue = 0;
-        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
-            const packed = LEAF_DEST[i];
-            if (squareToSlot[packed >>> 7] >= 0) continue;
-            const target = squareToSlot[packed & 127];
-            mobilityValue += target >>> 31;
-            relations[2 + target] |= bit;
-            attackedTargetMask |= attacks[side + target];
-        }
-        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
-        if (color === 0) redMobility += mobilityDelta;
-        else blackMobility += mobilityDelta;
-    }
-    while (sourceMask) {
-        const slot = 31 - Math.clz32(sourceMask);
-        const bit = 1 << slot;
-        sourceMask ^= bit;
-        const color = (~redSlots >>> slot) & 1;
-        const side = 1 + color * LEAF_SIDE_STRIDE;
-        let palace = 0;
-        let mobilityValue = 0;
-        let word = slotWord[slot];
-        while (word) {
-            const sq = (word & 127) - 1;
-            const target = squareToSlot[sq];
-            const empty = target >>> 31;
-            mobilityValue += empty;
-            palace |= (empty & (word >>> 7)) << (sq & 31);
-            relations[2 + target] |= bit;
-            attackedTargetMask |= attacks[side + target];
-            word >>>= 8;
-        }
-        const mobilityDelta = mobilityValue - frameMobility[baseSlots + slot];
-        if (color === 0) {
-            redMobility += mobilityDelta;
-            redPalace |= palace;
-        } else {
-            blackMobility += mobilityDelta;
-            blackPalace |= palace;
-        }
-    }
-    scratchLeafPalaceAttack[0] = redPalace;
-    scratchLeafPalaceAttack[1] = blackPalace;
-    scratchLeafTotals[2] = redMobility;
-    scratchLeafTotals[5] = blackMobility;
-    return attackedTargetMask;
 };
 
 // 全量检查点：只用于根局面。
 const refreshLeafCheckpoint = () => {
     const state = searchState;
     const frame = leafPly;
-    const alive = state.alive;
+    const alive = searchVars[VAR_ALIVE];
     buildLeafContributions(alive, LEAF_EMPTY_FRAME, frame);
     leafMobility[frame] = scratchLeafTotals[2] | (scratchLeafTotals[5] << 16);
-    framePalaceSources[frame] = scratchLeafPalaceSources;
+    framePalaceSources[frame] = searchVars[VAR_PALACE_SOURCES];
     frameSources.set(scratchLeafSources, frame * 32);
-    const redSlots = state.redSlots;
+    const redSlots = searchVars[VAR_RED_SLOTS];
     let captureSources = 0, attackedTargets = 0;
     for (let slot = 0; slot < state.slotCount; slot++) {
         const attackers = scratchLeafSources[slot] & (redSlots ^ (state.unguardedThreat[slot] >> 31));
@@ -1726,7 +1562,7 @@ const advanceLeafCheckpoint = () => {
     const baseSlots = base * 32;
     const frameSlots = frame * 32;
     const slotCount = state.slotCount;
-    const alive = state.alive;
+    const alive = searchVars[VAR_ALIVE];
     const sources = alive & leafDirtySlots[leafPly];
     const keep = alive ^ sources;
     for (let i = 0; i < 8; i++) {
@@ -1746,9 +1582,9 @@ const advanceLeafCheckpoint = () => {
     const redMobility = (mobility & 0xffff) + scratchLeafTotals[2];
     const blackMobility = (mobility >>> 16) + scratchLeafTotals[5];
     leafMobility[frame] = redMobility | (blackMobility << 16);
-    framePalaceSources[frame] = keptPalace | scratchLeafPalaceSources;
+    framePalaceSources[frame] = keptPalace | searchVars[VAR_PALACE_SOURCES];
 
-    const redSlots = state.redSlots;
+    const redSlots = searchVars[VAR_RED_SLOTS];
     // 无守分的符号对应目标颜色，与增量叶评估使用同一攻守筛选方式。
     const unguarded = state.unguardedThreat;
     let attackedTargets = 0;
@@ -1781,7 +1617,7 @@ const advanceLeafCheckpoint = () => {
 // 单攻时只需确认有没有有效守子。与 collectPinnedGuardSlots 一致，将帅不参与牵制过滤。
 const hasLegalLeafGuard = (target, guards, ownRed) => {
     const state = searchState;
-    if (guards & state.generalSlotMask) return true;
+    if (guards & searchVars[VAR_GENERALS]) return true;
     while (guards) {
         const slot = 31 - Math.clz32(guards);
         if (!isPinnedGuard(slot, ownRed) || pinnedCanGuardSquare(slot, state.slotToSquare[target])) return true;
@@ -1793,11 +1629,11 @@ const hasLegalLeafGuard = (target, guards, ownRed) => {
 // 仅多攻有守时检查这一个目标的牵制，直接结算，避免写回守子表和重新遍历。
 const multiAttackThreat = (target, attacks, guards, unguarded) => {
     const state = searchState;
-    let check = guards & ~state.generalSlotMask;
+    let check = guards & ~searchVars[VAR_GENERALS];
     while (check) {
-        const bit = check & -check;
+        const source = 31 - Math.clz32(check);
+        const bit = 1 << source;
         check ^= bit;
-        const source = 31 - Math.clz32(bit);
         if (isPinnedGuard(source, unguarded < 0) && !pinnedCanGuardSquare(source, state.slotToSquare[target])) {
             guards ^= bit;
         }
@@ -1811,7 +1647,7 @@ const multiAttackThreat = (target, attacks, guards, unguarded) => {
 
 const recordLeafStats = (sources, targets, keep, frameSlots) => {
     const pieceState = searchState;
-    const generals = pieceState.generalSlotMask;
+    const generals = searchVars[VAR_GENERALS];
     let dirtyCount = 0;
     let dirty = sources >>> 0;
     while (dirty) {
@@ -1835,12 +1671,15 @@ const recordLeafStats = (sources, targets, keep, frameSlots) => {
     }
 };
 
-// 返回红方视角的威胁净分。evalSide 是轮到走棋的一方。
-const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
+// 叶评估主体，返回红方视角的威胁净分。evalSide 是轮到走棋的一方。
+// 先合并检查点里保留的来源与脏子的贡献，再逐个结算受攻目标。不回写检查点，
+// 脏子的攻守、机动和九宫计算与 buildLeafContributions 同步。
+const calculateIncrementalLeafRelations = (evalSide) => {
     const pieceState = searchState;
+    const aliveMask = searchVars[VAR_ALIVE];
     const relationStart = searchProfile ? performance.now() : 0;
     let tacticalMs = 0;
-    const redSlots = pieceState.redSlots;
+    const redSlots = searchVars[VAR_RED_SLOTS];
     const tracked = leafPly >= 0 && leafPly < LEAF_PLY_LIMIT;
     const frame = tracked ? leafFrameAtPly[leafPly] : LEAF_EMPTY_FRAME;
     const frameSlots = frame * 32;
@@ -1848,7 +1687,169 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     // 转移来源是存活脏子的子集，这些子仍保留其余关系。
     const sources = tracked ? (leafDirtySlots[leafPly] & aliveMask) ^ transfer : aliveMask;
     const keep = aliveMask ^ sources;
-    let candidates = sumLeafContributions(sources, frame, tracked ? leafMobility[leafPly] : 0, keep);
+    searchVars[VAR_LEAF_KEEP] = keep;
+    let sourceMask = sources;
+    const squareToSlot = pieceState.squareToSlot;
+    const slotWord = pieceState.slotWord;
+    const rowOccupancy = pieceState.rowOccupancy;
+    const colOccupancy = pieceState.colOccupancy;
+    const relations = scratchSourceBuffer;
+    const attacks = pieceState.attackBits;
+    // 每次清零 32 个来源掩码。两端的哨兵从不参与结算。
+    const pairs = scratchLeafRelationPairs;
+    pairs[0] = 0; pairs[1] = 0; pairs[2] = 0; pairs[3] = 0;
+    pairs[4] = 0; pairs[5] = 0; pairs[6] = 0; pairs[7] = 0;
+    pairs[8] = 0; pairs[9] = 0; pairs[10] = 0; pairs[11] = 0;
+    pairs[12] = 0; pairs[13] = 0; pairs[14] = 0; pairs[15] = 0;
+    // 父帧保留的机动力已排除被吃的子，只需再加脏子的差值。
+    const mobility = tracked ? leafMobility[leafPly] : 0;
+    let redMobility = mobility & 0xffff;
+    let blackMobility = mobility >>> 16;
+    let redPalace = 0;
+    let blackPalace = 0;
+    let palaceSources = keep & framePalaceSources[frame];
+    while (palaceSources !== 0) {
+        const slot = 31 - Math.clz32(palaceSources | 0);
+        palaceSources ^= 1 << slot;
+        if (redSlots & (1 << slot)) redPalace |= framePalace[frameSlots + slot];
+        else blackPalace |= framePalace[frameSlots + slot];
+    }
+    let attackedTargetMask = 0;
+
+    // 车炮的行列索引基址已按起点存好，低位留给对应行列的占位掩码。
+    let sliders = sourceMask & searchVars[VAR_SLIDERS];
+    sourceMask ^= sliders;
+    while (sliders !== 0) {
+        const slot = 31 - Math.clz32(sliders | 0);
+        const bit = 1 << slot;
+        sliders ^= bit;
+        const lineBase = slotWord[slot];
+        const color = (lineBase >>> 8) & 1;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        const r = lineBase & 15, c = (lineBase >>> 4) & 15;
+        const rankLine = RANK_LINES[(lineBase & 0xfe00) | rowOccupancy[r]];
+        const fileLine = FILE_LINES[(lineBase >>> 16) | colOccupancy[c]];
+        // 机动力只占 4 位。行列合计最多 17，分别屏蔽低位后相加，避免目标偏移进位。
+        const mobilityValue = ((rankLine & 0x3c000) + (fileLine & 0x3c000)) >>> 14;
+        const rowBase = r * COLS;
+        const t0 = squareToSlot[rowBase + (rankLine & 127)];
+        const t1 = squareToSlot[rowBase + ((rankLine >>> 7) & 127)];
+        const t2 = squareToSlot[c + (fileLine & 127)];
+        const t3 = squareToSlot[c + ((fileLine >>> 7) & 127)];
+        relations[2 + t0] |= bit;
+        relations[2 + t1] |= bit;
+        relations[2 + t2] |= bit;
+        relations[2 + t3] |= bit;
+        attackedTargetMask |= attacks[side + t0] | attacks[side + t1] | attacks[side + t2] | attacks[side + t3];
+        // 控制位图从第 18 位起。横线取列 3..5，竖线红攻行 7..9，黑攻行 0..2。
+        const fileBits = (fileLine >>> (25 - color * 7)) & 7;
+        const palace = Math.imul((rankLine >>> 21) & 7, LEAF_RANK_PALACE[color * ROWS + r]) |
+            LEAF_FILE_PALACE[(color * COLS + c) * 8 + fileBits];
+        const mobilityDelta = mobilityValue - frameMobility[frameSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    // sourceMask 已排除被吃的子。每条马腿只查一次，边线可能只有一个落点。
+    let horses = sourceMask & pieceState.typeSlots[SEARCH_TYPE.horse];
+    sourceMask ^= horses;
+    while (horses !== 0) {
+        const slot = 31 - Math.clz32(horses | 0);
+        const bit = 1 << slot;
+        horses ^= bit;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let palace = 0, mobilityValue = 0;
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
+            const pair = LEAF_HORSE_PAIRS[i];
+            if (squareToSlot[pair & 127] >= 0) continue;
+            const d0 = (pair >>> 7) & 127;
+            const t0 = squareToSlot[d0];
+            const empty0 = t0 >>> 31;
+            mobilityValue += empty0;
+            palace |= (empty0 & (pair >>> (21 + color))) << (d0 & 31);
+            relations[2 + t0] |= bit;
+            attackedTargetMask |= attacks[side + t0];
+
+            // 边线缺少第二个落点时，127 指向无目标哨兵，不计机动力或攻防。
+            const d1 = (pair >>> 14) & 127;
+            const t1 = squareToSlot[d1];
+            const empty1 = t1 >>> 31;
+            mobilityValue += empty1;
+            palace |= (empty1 & (pair >>> (23 + color))) << (d1 & 31);
+            relations[2 + t1] |= bit;
+            attackedTargetMask |= attacks[side + t1];
+        }
+        const mobilityDelta = mobilityValue - frameMobility[frameSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    // 象眼与落点同时查表。象不过河，九宫贡献恒为零。
+    let elephants = sourceMask & pieceState.typeSlots[SEARCH_TYPE.elephant];
+    sourceMask ^= elephants;
+    while (elephants !== 0) {
+        const slot = 31 - Math.clz32(elephants | 0);
+        const bit = 1 << slot;
+        elephants ^= bit;
+        const word = slotWord[slot];
+        const color = (word >>> 15) & 1;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let mobilityValue = 0;
+        for (let i = word & 32767, n = word >>> 16; i < n; i++) {
+            const packed = LEAF_DEST[i];
+            if (squareToSlot[packed >>> 7] >= 0) continue;
+            const target = squareToSlot[packed & 127];
+            mobilityValue += target >>> 31;
+            relations[2 + target] |= bit;
+            attackedTargetMask |= attacks[side + target];
+        }
+        const mobilityDelta = mobilityValue - frameMobility[frameSlots + slot];
+        if (color === 0) redMobility += mobilityDelta;
+        else blackMobility += mobilityDelta;
+    }
+    while (sourceMask !== 0) {
+        const slot = 31 - Math.clz32(sourceMask | 0);
+        const bit = 1 << slot;
+        sourceMask ^= bit;
+        const color = (~redSlots >>> slot) & 1;
+        const side = 1 + color * LEAF_SIDE_STRIDE;
+        let palace = 0;
+        let mobilityValue = 0;
+        let word = slotWord[slot];
+        while (word !== 0) {
+            const sq = (word & 127) - 1;
+            const target = squareToSlot[sq];
+            const empty = target >>> 31;
+            mobilityValue += empty;
+            palace |= (empty & (word >>> 7)) << (sq & 31);
+            relations[2 + target] |= bit;
+            attackedTargetMask |= attacks[side + target];
+            word >>>= 8;
+        }
+        const mobilityDelta = mobilityValue - frameMobility[frameSlots + slot];
+        if (color === 0) {
+            redMobility += mobilityDelta;
+            redPalace |= palace;
+        } else {
+            blackMobility += mobilityDelta;
+            blackPalace |= palace;
+        }
+    }
+    scratchLeafPalaceAttack[0] = redPalace;
+    scratchLeafPalaceAttack[1] = blackPalace;
+    scratchLeafTotals[2] = redMobility;
+    scratchLeafTotals[5] = blackMobility;
+    let candidates = attackedTargetMask;
     if (transfer) {
         // 落点仍被占，将关系转给新目标。攻守和牵制均在合并后按当前局面判断。
         const mover = leafTransferTarget[leafPly];
@@ -1864,10 +1865,10 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
     let netThreat = 0, ownWorst = 0;
     const flip = evalSide - 1;
     // 转移关系的棋子仍在 keep 中，须排除它们原先攻击的已被吃目标。
-    const generals = pieceState.generalSlotMask;
+    const generals = searchVars[VAR_GENERALS];
     candidates |= frameAttackedTargets[frame] & aliveMask;
-    while (candidates) {
-        const slot = 31 - Math.clz32(candidates);
+    while (candidates !== 0) {
+        const slot = 31 - Math.clz32(candidates | 0);
         const bit = 1 << slot;
         candidates ^= bit;
         const related = scratchLeafSources[slot] | (frameSources[frameSlots + slot] & keep);
@@ -1885,9 +1886,10 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
         let threat = value;
         // 单攻的交换分与守子价值无关。多攻才需要收齐守子并比较出子顺序。
         if (guards) {
-            if ((attacks & (attacks - 1)) === 0) {
+            const leading = Math.clz32(attacks | 0);
+            if ((attacks ^ (1 << (31 - leading))) === 0) {
                 if (hasLegalLeafGuard(slot, guards, value < 0)) {
-                    threat = pieceState.singleThreat[(slot << 5) | Math.clz32(attacks)];
+                    threat = pieceState.singleThreat[(slot << 5) | leading];
                 }
             } else {
                 const tacticalStart = searchProfile ? performance.now() : 0;
@@ -1896,10 +1898,11 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
             }
         }
         netThreat += threat;
-        ownWorst = Math.max(ownWorst, (threat ^ flip) - flip);
+        // 无分支取较大值，全程保持整数。
+        const gap = ownWorst - ((threat ^ flip) - flip);
+        ownWorst -= gap & (gap >> 31);
     }
-    scratchLeafAttackedTargetMask = targets;
-    scratchLeafKeep = keep;
+    searchVars[VAR_LEAF_TARGETS] = targets;
 
     if (collectSearchMetrics) recordLeafStats(sources, targets, keep, frameSlots);
 
@@ -1918,9 +1921,9 @@ const calculateIncrementalLeafRelations = (aliveMask, evalSide) => {
 };
 
 // SEE 排序复用缓冲，降低叶评估 GC
-const seeAttackerTypeCounts = new Uint8Array(8);
-const seeGuardTypeCounts = new Uint8Array(8);
-const seeMaterialByType = new Int32Array(8);
+const seeAttackerTypeCounts = fixedArray(Uint8Array, 8);
+const seeGuardTypeCounts = fixedArray(Uint8Array, 8);
+const seeMaterialByType = fixedArray(Int32Array, 8);
 
 const recordLegalTreeMove = (from, to, capturedSlot, capturedCode) => {
     const parent = leafPly;
@@ -2024,7 +2027,7 @@ const calculateStaticExchangeScore = (
 class ZobristHasher {
     constructor() {
         this.hashTableFlat = new Int32Array(90 * 14);
-        this.evalInitiatorKeys = new Int32Array(2);
+        this.evalInitiatorKeys = fixedArray(Int32Array, 2);
         const MAX_SAFE = 0x1FFFFFFFFFFFFF; // 2^53 - 1
 
         // Simple seeded RNG (LCG - Linear Congruential Generator)
@@ -2637,28 +2640,28 @@ const getHistoryScore = (move) => historyTable[move];
 
 // 仅在仍有车、马或炮时允许空步，避开最容易出现 zugzwang 的低子力残局。
 const hasNullMoveMaterial = (color) => {
-    const pieceState = searchState;
-    const own = color === SIDE_RED ? pieceState.redSlots : ~pieceState.redSlots;
-    return (own & pieceState.alive & pieceState.nullMoveMaterialMask) !== 0;
+    const own = color === SIDE_RED ? searchVars[VAR_RED_SLOTS] : ~searchVars[VAR_RED_SLOTS];
+    return (own & searchVars[VAR_ALIVE] & searchVars[VAR_NULL_MATERIAL]) !== 0;
 };
 
 // 叶评估用的交换计算：双方都按子力从小到大出子。攻防掩码已经给出参与的槽位，
 // 按槽位直接取子力，不必先解码兵种再逐类计数。结果与 calculateStaticExchangeScore 相同。
-let scratchSeeTakenBit = 0;
 const takeLowestSlotMaterial = (mask, slotMaterial) => {
-    let bestBit = mask & -mask;
-    let best = slotMaterial[31 - Math.clz32(bestBit)];
+    const first = 31 - Math.clz32(mask);
+    let bestBit = 1 << first;
+    let best = slotMaterial[first];
     mask ^= bestBit;
     while (mask !== 0) {
-        const bit = mask & -mask;
+        const slot = 31 - Math.clz32(mask);
+        const bit = 1 << slot;
         mask ^= bit;
-        const value = slotMaterial[31 - Math.clz32(bit)];
+        const value = slotMaterial[slot];
         if (value < best) {
             best = value;
             bestBit = bit;
         }
     }
-    scratchSeeTakenBit = bestBit;
+    searchVars[VAR_SEE_TAKEN] = bestBit;
     return best;
 };
 
@@ -2666,11 +2669,11 @@ const calculateSlotExchangeScore = (targetValue, attackers, guards, slotMaterial
     let score = targetValue;
     while (attackers !== 0 && guards !== 0) {
         const attackerValue = takeLowestSlotMaterial(attackers, slotMaterial);
-        attackers ^= scratchSeeTakenBit;
+        attackers ^= searchVars[VAR_SEE_TAKEN];
         score -= attackerValue;
         if (!attackers) break;
         score += takeLowestSlotMaterial(guards, slotMaterial);
-        guards ^= scratchSeeTakenBit;
+        guards ^= searchVars[VAR_SEE_TAKEN];
     }
     return score;
 };
@@ -2734,20 +2737,19 @@ const leafSafety = () => {
 
 // 搜索叶：关系 + 威胁/SEE + 安全 + 汇总（要求 searchState 已载入当前局面）
 const evaluateLeaf = (evalSide) => {
-    const pieceState = searchState;
     const __t0 = searchProfile ? performance.now() : 0;
-    const netThreat = calculateIncrementalLeafRelations(pieceState.alive, evalSide);
+    const netThreat = calculateIncrementalLeafRelations(evalSide);
     const netSafety = leafSafety();
 
     let netTotal;
     if (leafUnityWeights) {
-        netTotal = pieceState.netMaterial + pieceState.netPosition +
+        netTotal = searchVars[VAR_MATERIAL] + searchVars[VAR_POSITION] +
             netThreat + netSafety +
             (scratchLeafTotals[2] - scratchLeafTotals[5]);
     } else {
         netTotal =
-            pieceState.netMaterial * leafWMaterial +
-            pieceState.netPosition * leafWPosition +
+            searchVars[VAR_MATERIAL] * leafWMaterial +
+            searchVars[VAR_POSITION] * leafWPosition +
             netThreat * leafWThreat +
             netSafety * leafWSafety +
             (scratchLeafTotals[2] - scratchLeafTotals[5]) * leafWMobility;
@@ -2771,14 +2773,14 @@ export function inspectLeafPathForTest(board, moves, checkpointInterval = 0) {
     const snapshot = (side) => {
         const score = evaluateLeaf(side);
         const safety = leafSafety();
-        const threat = calculateIncrementalLeafRelations(state.alive, side);
+        const threat = calculateIncrementalLeafRelations(side);
         const base = (leafPly >= 0 && leafPly < LEAF_PLY_LIMIT ? leafFrameAtPly[leafPly] : LEAF_EMPTY_FRAME) * 32;
-        const sources = scratchLeafSources.map((mask, slot) => state.alive & (1 << slot)
-            ? mask | (frameSources[base + slot] & scratchLeafKeep) : 0);
+        const sources = scratchLeafSources.map((mask, slot) => searchVars[VAR_ALIVE] & (1 << slot)
+            ? mask | (frameSources[base + slot] & searchVars[VAR_LEAF_KEEP]) : 0);
         return {
             threat, safety, score, sources,
             mobility: [scratchLeafTotals[2], scratchLeafTotals[5]],
-            palace: [...scratchLeafPalaceAttack], attacked: scratchLeafAttackedTargetMask
+            palace: [...scratchLeafPalaceAttack], attacked: searchVars[VAR_LEAF_TARGETS]
         };
     };
     try {
@@ -2816,19 +2818,25 @@ export function inspectLeafPathForTest(board, moves, checkpointInterval = 0) {
 // 搜索用净分：完整形势评估（关系/威胁/安全/机动），仅跳过终局着法枚举；带 Zobrist 缓存
 // 威胁分与轮到谁走有关，缓存键须区分行棋方。
 const EVAL_BLACK_KEY = 0x5bd1e995;
-const staticSearchEval = (boardHash, evalSide) => {
-    const state = searchState;
-    const cacheKey = boardHash ^ evalKeyBySide[evalSide];
-    const verificationKey = state.evalVerificationHash;
-    const combinedKey = cacheKey ^ verificationKey;
+const staticSearchEval = (evalSide) => {
+    const cacheKey = searchVars[VAR_HASH] ^ evalKeyBySide[evalSide];
+    const combinedKey = cacheKey ^ searchVars[VAR_VERIFY];
     const cacheSlot = cacheKey & EVAL_CACHE_MASK;
-    if (evalCacheKeys[cacheSlot] === combinedKey && (combinedKey !== 0 || zeroKeyValid[cacheSlot])) {
-        if (collectSearchMetrics) perfStats.staticEvalCacheHits++;
-        leafRelationScratchFresh = false;
-        return evalCacheValues[cacheSlot];
+    if (evalCacheKeys[cacheSlot] !== combinedKey || (combinedKey === 0 && !zeroKeyValid[cacheSlot])) {
+        return evaluateUncached(evalSide);
     }
+    if (collectSearchMetrics) perfStats.staticEvalCacheHits++;
+    leafRelationScratchFresh = false;
+    return evalCacheValues[cacheSlot];
+};
+
+// 未命中时单独成函数，让缓存查询足够小，能内联到各层搜索里。
+const evaluateUncached = (evalSide) => {
     if (collectSearchMetrics) perfStats.staticEvalCacheMisses++;
     const net = evaluateLeaf(evalSide);
+    const cacheKey = searchVars[VAR_HASH] ^ evalKeyBySide[evalSide];
+    const combinedKey = cacheKey ^ searchVars[VAR_VERIFY];
+    const cacheSlot = cacheKey & EVAL_CACHE_MASK;
     // 非零键覆盖此槽时，查找只比较键，无需复位这个标记。
     if (combinedKey === 0) zeroKeyValid[cacheSlot] = 1;
     evalCacheKeys[cacheSlot] = combinedKey;
@@ -2840,10 +2848,10 @@ const staticSearchEval = (boardHash, evalSide) => {
 // move is in check and must search all evasions.
 const quiescenceMoveBuffers = Array.from({ length: MAX_QUIESCENCE_PLY }, createMoveList);
 
-// 吃子打分时就按降序插入已排好的前缀，同分保留原顺序。
+// 吃子打分时就按降序插入已排好的前缀。调用方从高槽位往低槽位生成，同分时后来的排在前面。
 const insertScoredCapture = (moves, end, move, score) => {
     let i = end;
-    while (i > 0 && captureSortScoreScratch[i - 1] < score) {
+    while (i > 0 && captureSortScoreScratch[i - 1] <= score) {
         moves[i] = moves[i - 1];
         captureSortScoreScratch[i] = captureSortScoreScratch[i - 1];
         i--;
@@ -2858,7 +2866,7 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
     if (searchProfile) perfStats.captureGenCount++;
     const state = searchState;
     const isRed = currentPlayer === SIDE_RED;
-    const count = appendCaptures(moves, 0, isRed, captureSourceMask(isRed));
+    const count = appendCaptures(moves, 0, isRed);
     if (count > 1) {
         const squareToSlot = state.squareToSlot;
         const material = state.slotMaterial;
@@ -2876,7 +2884,8 @@ const generateQuiescenceMoves = (currentPlayer, moves) => {
 };
 
 // 按叶关系展开吃子，同分时保留目标槽、攻击槽升序。
-const emitCapturesFromLeafRelations = (moves, targetBits) => {
+const emitCapturesFromLeafRelations = (moves) => {
+    let targetBits = searchVars[VAR_CAPTURE_TARGETS];
     const pieceState = searchState;
     const __t0 = searchProfile ? performance.now() : 0;
     if (searchProfile) perfStats.emitCapturesFromRelCount++;
@@ -2884,29 +2893,31 @@ const emitCapturesFromLeafRelations = (moves, targetBits) => {
     const slotMaterial = pieceState.slotMaterial;
     const tracked = leafPly >= 0 && leafPly < LEAF_PLY_LIMIT;
     const base = tracked ? leafFrameAtPly[leafPly] * 32 : LEAF_EMPTY_FRAME * 32;
-    const keep = scratchLeafKeep;
-    const own = (targetBits & pieceState.redSlots) ? ~pieceState.redSlots : pieceState.redSlots;
+    const keep = searchVars[VAR_LEAF_KEEP];
+    const own = (targetBits & searchVars[VAR_RED_SLOTS]) ? ~searchVars[VAR_RED_SLOTS] : searchVars[VAR_RED_SLOTS];
 
     // 同一批目标都属于对方，只有通过静态截断和剪枝的目标才需还原攻击者。
     let count = 0;
     while (targetBits !== 0) {
-        const targetBit = targetBits & -targetBits;
-        targetBits ^= targetBit;
-        const targetSlot = 31 - Math.clz32(targetBit);
+        const targetSlot = 31 - Math.clz32(targetBits);
+        targetBits ^= 1 << targetSlot;
         // These values are shared by every attacker of this target. Keep the
         // inner loop focused on attacker-specific state and move emission.
         const toSq = slotToSquare[targetSlot];
         let attackerMask = (scratchLeafSources[targetSlot] | (frameSources[base + targetSlot] & keep)) & own;
         // 全层只有一着时无需给它打分。
-        if (!targetBits && count === 0 && !(attackerMask & (attackerMask - 1))) {
-            moves[count++] = (slotToSquare[31 - Math.clz32(attackerMask)] << 7) | toSq;
-            break;
+        if (targetBits === 0 && count === 0) {
+            const attackerSlot = 31 - Math.clz32(attackerMask);
+            if ((attackerMask ^ (1 << attackerSlot)) === 0) {
+                moves[0] = (slotToSquare[attackerSlot] << 7) | toSq;
+                count = 1;
+                break;
+            }
         }
         const victimScore = slotMaterial[targetSlot] * 16;
         while (attackerMask !== 0) {
-            const attackerBit = attackerMask & -attackerMask;
-            attackerMask ^= attackerBit;
-            const attackerSlot = 31 - Math.clz32(attackerBit);
+            const attackerSlot = 31 - Math.clz32(attackerMask);
+            attackerMask ^= 1 << attackerSlot;
             const fromSq = slotToSquare[attackerSlot];
             const moverValue = slotMaterial[attackerSlot];
             insertScoredCapture(moves, count++, (fromSq << 7) | toSq, victimScore - moverValue);
@@ -2919,18 +2930,19 @@ const emitCapturesFromLeafRelations = (moves, targetBits) => {
 const QS_MATE_LOSS = -100000;
 const QS_MATE_WIN = 100000;
 // 按本次搜索发起方预计算，静搜无解时直接按行棋方读取。
-const qsMateBySide = new Int32Array(2);
+const qsMateBySide = fixedArray(Int32Array, 2);
 
 // delta pruning 安全边界。被吃子价值加此边界仍达不到 alpha/beta 时跳过该捕获。
 // 取一个兵/卒/炮/士的价值（200）——棋子价值表里最弱档，对应 chess 引擎常用的 1 兵边界。
 const QUIESCENCE_DELTA_MARGIN = 200;
 
 // 找到一个能通过 delta 的目标即可停止，无需计算最大值。
-const allCapturesPruned = (targetBits, slotMaterial, standPat, maximizing, alpha, beta) => {
+const allCapturesPruned = (slotMaterial, standPat, maximizing, alpha, beta) => {
+    let targetBits = searchVars[VAR_CAPTURE_TARGETS];
     while (targetBits) {
-        const bit = targetBits & -targetBits;
-        targetBits ^= bit;
-        const victim = slotMaterial[31 - Math.clz32(bit)];
+        const slot = 31 - Math.clz32(targetBits);
+        targetBits ^= 1 << slot;
+        const victim = slotMaterial[slot];
         if (maximizing
             ? standPat + victim + QUIESCENCE_DELTA_MARGIN >= alpha
             : standPat - victim - QUIESCENCE_DELTA_MARGIN <= beta) return false;
@@ -2945,40 +2957,41 @@ const recordCaptureSort = (moveCount) => {
 };
 
 const quiescence = (
-    alpha, beta, currentPlayer, boardHash, qsPly, knownInCheck
+    alpha, beta, currentPlayer, qsPly, knownInCheck
 ) => {
     const maximizing = currentPlayer === activeSearchInitiator;
     if (collectSearchMetrics) perfStats.quiescenceCalls++;
     // 未被将时只估分一次，达到边界就不进入走子循环。被将时没有静态截断。
     let standPat = 0;
     if (!knownInCheck) {
-        standPat = staticSearchEval(boardHash, currentPlayer);
+        standPat = staticSearchEval(currentPlayer);
         if (maximizing ? standPat >= beta : standPat <= alpha) return standPat;
     }
     return continueQuiescence(
-        alpha, beta, currentPlayer, boardHash, qsPly, knownInCheck, maximizing, standPat
+        alpha, beta, currentPlayer, qsPly, knownInCheck, maximizing, standPat
     );
 };
 
 const continueQuiescence = (
-    alpha, beta, currentPlayer, boardHash, qsPly, knownInCheck, maximizing, standPat
+    alpha, beta, currentPlayer, qsPly, knownInCheck, maximizing, standPat
 ) => {
     const state = searchState;
+    const boardHash = searchVars[VAR_HASH];
+    const parentVerifyHash = searchVars[VAR_VERIFY];
     if (qsPly >= SEARCH_QUIESCENCE_DEPTH) {
         // Only checked positions recurse past the capture horizon. Compare
         // ancestors two plies apart so the side to move also matches.
         if (qsPly >= MAX_QUIESCENCE_PLY) return 0;
-        const verificationHash = state.evalVerificationHash;
         for (let ply = qsPly - 2; ply >= SEARCH_QUIESCENCE_DEPTH; ply -= 2) {
             if (qsPathHashes[ply] === boardHash &&
-                qsPathVerificationHashes[ply] === verificationHash) {
+                qsPathVerificationHashes[ply] === parentVerifyHash) {
                 // The previous move gave check. Make the AI change its own
                 // repeating check, and score an opponent's cycle as neutral.
                 return maximizing ? 0 : QS_MATE_LOSS;
             }
         }
         qsPathHashes[qsPly] = boardHash;
-        qsPathVerificationHashes[qsPly] = verificationHash;
+        qsPathVerificationHashes[qsPly] = parentVerifyHash;
     }
     let checkInfo = NO_CHECK_INFO;
     if (knownInCheck) {
@@ -2996,19 +3009,20 @@ const continueQuiescence = (
             ? standPat + QUIESCENCE_DELTA_MARGIN < alpha
             : standPat - QUIESCENCE_DELTA_MARGIN > beta;
         if (leafRelationScratchFresh) {
-            targetBits = scratchLeafAttackedTargetMask &
-                (currentPlayer === SIDE_RED ? ~state.redSlots : state.redSlots);
+            targetBits = searchVars[VAR_LEAF_TARGETS] &
+                (currentPlayer === SIDE_RED ? ~searchVars[VAR_RED_SLOTS] : searchVars[VAR_RED_SLOTS]);
+            searchVars[VAR_CAPTURE_TARGETS] = targetBits;
             if (!targetBits) {
                 if (canPruneCapture && collectSearchMetrics) perfStats.quiescenceDeltaLayers++;
                 return standPat;
             }
             if (canPruneCapture) {
-                if (allCapturesPruned(targetBits, state.slotMaterial, standPat, maximizing, alpha, beta)) {
+                if (allCapturesPruned(state.slotMaterial, standPat, maximizing, alpha, beta)) {
                     if (collectSearchMetrics) perfStats.quiescenceDeltaLayers++;
                     return standPat;
                 }
                 // 只有一个目标时，所有攻击子都通过了当前边界。窗口收紧后再检查。
-                canPruneCapture = (targetBits & (targetBits - 1)) !== 0;
+                canPruneCapture = (targetBits ^ (1 << (31 - Math.clz32(targetBits)))) !== 0;
             }
         } else if (canPruneCapture) {
             // 缓存命中时沿用将帅价值作为上界。
@@ -3027,7 +3041,7 @@ const continueQuiescence = (
     if (knownInCheck) {
         moveCount = generateCheckEvasions(moves, currentPlayer, checkInfo);
     } else if (targetBits) {
-        moveCount = emitCapturesFromLeafRelations(moves, targetBits);
+        moveCount = emitCapturesFromLeafRelations(moves);
     } else {
         moveCount = generateQuiescenceMoves(currentPlayer, moves);
     }
@@ -3043,8 +3057,7 @@ const continueQuiescence = (
         ? (currentPlayer === SIDE_RED ? state.redGeneralSq : state.blackGeneralSq)
         : -1;
     let bestEval = knownInCheck ? (maximizing ? -SEARCH_INF : SEARCH_INF) : standPat;
-    const parentVerifyHash = state.evalVerificationHash;
-    const parentPosition = state.netPosition;
+    const parentPosition = searchVars[VAR_POSITION];
     let legalMovesFound = 0;
     for (let i = 0; i < moveCount; i++) {
         const move = moves[i];
@@ -3088,13 +3101,14 @@ const continueQuiescence = (
         if (receivesCheck) {
             if (collectSearchMetrics) perfStats.illegalMovesSkipped++;
             unmakeSearchMove(
-                fromSq, toSq, undoCapturedSlot,
-                moverCode, capturedCode, parentVerifyHash, parentPosition
+                fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
             );
+            searchVars[VAR_HASH] = boardHash;
+            searchVars[VAR_VERIFY] = parentVerifyHash;
+            searchVars[VAR_POSITION] = parentPosition;
             continue;
         }
         recordLegalTreeMove(fromSq, toSq, undoCapturedSlot, capturedCode);
-        const nextHash = boardHash ^ moveHashDelta;
         const childInCheck = moveGivesCheck(
             nextPlayer, fromSq, toSq, moverCode, GENERAL_REL_LINE
         );
@@ -3105,18 +3119,20 @@ const continueQuiescence = (
         if (collectSearchMetrics && (childInCheck || nextPly < SEARCH_QUIESCENCE_DEPTH)) {
             perfStats.quiescenceCalls++;
         }
-        let value = childInCheck ? 0 : staticSearchEval(nextHash, nextPlayer);
+        let value = childInCheck ? 0 : staticSearchEval(nextPlayer);
         if (childInCheck || (nextPly < SEARCH_QUIESCENCE_DEPTH &&
             (maximizing ? value > alpha : value < beta))) {
             value = continueQuiescence(
-                alpha, beta, nextPlayer, nextHash, nextPly, childInCheck, !maximizing, value
+                alpha, beta, nextPlayer, nextPly, childInCheck, !maximizing, value
             );
         }
         leafPly--;
         unmakeSearchMove(
-            fromSq, toSq, undoCapturedSlot,
-            moverCode, capturedCode, parentVerifyHash, parentPosition
+            fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
         );
+        searchVars[VAR_HASH] = boardHash;
+        searchVars[VAR_VERIFY] = parentVerifyHash;
+        searchVars[VAR_POSITION] = parentPosition;
 
         // 未改善最佳值时，搜索窗口和吃子剪枝边界都不会变化。
         if (maximizing) {
@@ -3210,28 +3226,30 @@ const recordFrontierCutoff = (legalMovesFound, nextStage) => {
 };
 
 // 末层只有在首着之后、窗口仍宽时才需要 PVS。让这条低频路径独立，保留静搜回搜的完整入口。
-const probeFrontier = (alpha, beta, nextPlayer, nextHash, childInCheck, maximizing, standPat) => {
+const probeFrontier = (alpha, beta, nextPlayer, childInCheck, maximizing, standPat) => {
     if (collectSearchMetrics) perfStats.pvsAttempts++;
     const value = continueQuiescence(
         maximizing ? alpha : beta - NULL_WINDOW,
         maximizing ? alpha + NULL_WINDOW : beta,
-        nextPlayer, nextHash, 0, childInCheck, !maximizing, standPat
+        nextPlayer, 0, childInCheck, !maximizing, standPat
     );
     if (maximizing ? value <= alpha : value >= beta) return value;
     if (collectSearchMetrics) {
         perfStats.pvsReSearches++;
         perfStats.alphaBetaCalls++;
     }
-    return quiescence(alpha, beta, nextPlayer, nextHash, 0, childInCheck);
+    return quiescence(alpha, beta, nextPlayer, 0, childInCheck);
 };
 
 // 剩余深度为 1、未被将且不记主变的节点。约七成着法在这里试走，它用不到空步、减深、检查点和主搜递归。
 // 单独成函数后机器码小得多。逻辑与 alphaBeta 在 d = 1 时完全相同，改动其中一个时另一个必须同步。
-const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
+const searchFrontier = (alpha, beta, currentPlayer, searchDepth) => {
     const state = searchState;
-    const parentVerifyHash = state.evalVerificationHash;
-    const ttKey = (boardHash << 1) | currentPlayer;
-    const ttBase = transpositionTable.retrieve(ttKey, parentVerifyHash);
+    const boardHash = searchVars[VAR_HASH];
+    const parentVerifyHash = searchVars[VAR_VERIFY];
+    const ttKey = ((boardHash << 1) | currentPlayer) & TT_KEY_BITS;
+    const ttCheck = parentVerifyHash & TT_W0_CHECK_MASK;
+    const ttBase = transpositionTable.retrieve(ttKey, ttCheck);
     let ttMove = 0;
     if (ttBase >= 0) {
         const ttData = transpositionTable.data;
@@ -3264,8 +3282,14 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
     const red = currentPlayer === SIDE_RED;
     const ownGeneral = red ? state.redGeneralSq : state.blackGeneralSq;
     let ownLines = GENERAL_REL_LINE, enemyLines = GENERAL_REL_LINE;
-    const parentPosition = state.netPosition;
+    const parentPosition = searchVars[VAR_POSITION];
     const codes = state.squareCodes;
+    const pieces = SEARCH_PIECE_SQUARE;
+    const squareToSlot = state.squareToSlot;
+    const slotToSquare = state.slotToSquare;
+    const slotWord = state.slotWord;
+    const parentAlive = searchVars[VAR_ALIVE];
+    const parentMaterial = searchVars[VAR_MATERIAL];
     for (let moveIndex = 0; ; moveIndex++) {
         if (moveIndex >= moveCount) {
             if (nextStage >= 4) break;
@@ -3288,53 +3312,113 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
         const toSq = move & MOVE_TO_MASK;
         const moverCode = codes[fromSq];
         const capturedCode = codes[toSq];
-        const undoCapturedSlot = makeSearchMove(fromSq, toSq, moverCode, capturedCode);
+        // 末层试走的着法最多，走子和撤销在这里直接展开。父局面的哈希、位置分和子力都是局部值，
+        // 不必读改写，撤销时原样写回。改动 makeSearchMove 或 unmakeSearchMove 时须同步。
+        const moverSlot = squareToSlot[fromSq];
+        const capturedSlot = squareToSlot[toSq];
+        const src = SQUARE_OCCUPANCY[fromSq];
+        // 吃子时落点仍被占，掩码取零等于不翻转。
+        const dst = capturedSlot < 0 ? SQUARE_OCCUPANCY[toSq] : 0;
+        occupancy[src & 15] ^= (src >>> 9) & 511;
+        occupancy[(src >>> 4) & 31] ^= src >>> 18;
+        occupancy[dst & 15] ^= (dst >>> 9) & 511;
+        occupancy[(dst >>> 4) & 31] ^= dst >>> 18;
+        const moverBase = moverCode * REL_SQUARES;
+        const moverFrom = (moverBase + fromSq) * 4;
+        const moverTo = (moverBase + toSq) * 4;
+        let hash = boardHash ^ pieces[moverFrom + 2] ^ pieces[moverTo + 2];
+        let verifyHash = parentVerifyHash ^ pieces[moverFrom] ^ pieces[moverTo];
+        let position = parentPosition + pieces[moverTo + 1] - pieces[moverFrom + 1];
+        if (capturedSlot >= 0) {
+            const capturedAt = (capturedCode * REL_SQUARES + toSq) * 4;
+            hash ^= pieces[capturedAt + 2];
+            verifyHash ^= pieces[capturedAt];
+            position -= pieces[capturedAt + 1];
+            searchVars[VAR_ALIVE] = parentAlive ^ (1 << capturedSlot);
+            searchVars[VAR_MATERIAL] = parentMaterial + state.unguardedThreat[capturedSlot];
+            if ((capturedCode & 7) === 1) {
+                if (red) state.blackGeneralSq = -1;
+                else state.redGeneralSq = -1;
+            }
+        }
+        searchVars[VAR_HASH] = hash;
+        searchVars[VAR_VERIFY] = verifyHash;
+        searchVars[VAR_POSITION] = position;
+        slotToSquare[moverSlot] = toSq;
+        slotWord[moverSlot] = pieces[moverTo + 3];
+        squareToSlot[fromSq] = -1;
+        squareToSlot[toSq] = moverSlot;
+        codes[fromSq] = 0;
+        codes[toSq] = moverCode;
         const checkStart = searchProfile ? performance.now() : 0;
         const generalMove = (moverCode & 7) === 1;
+        if (generalMove) {
+            if (red) state.redGeneralSq = toSq;
+            else state.blackGeneralSq = toSq;
+        }
         const receivesCheck = generalMove
             ? isKingInCheckAtSquare(currentPlayer, toSq)
             : moveExposesCheck(currentPlayer, ownGeneral, fromSq, toSq, capturedCode !== 0, false, ownLines);
         if (collectSearchMetrics && generalMove) recordKingScan(true);
         if (searchProfile) perfStats.legalityCheckMs += performance.now() - checkStart;
+        let value = 0;
         if (receivesCheck) {
             if (collectSearchMetrics) perfStats.illegalMovesSkipped++;
-            unmakeSearchMove(
-                fromSq, toSq, undoCapturedSlot,
-                moverCode, capturedCode, parentVerifyHash, parentPosition
-            );
-            continue;
-        }
-        recordLegalTreeMove(fromSq, toSq, undoCapturedSlot, capturedCode);
-        const nextHash = boardHash ^ moveHashDelta;
-        const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode, enemyLines);
-        legalMovesFound++;
-        if (collectSearchMetrics) recordFrontierMove(legalMovesFound, moveIndex);
+        } else {
+            recordLegalTreeMove(fromSq, toSq, capturedSlot, capturedCode);
+            const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode, enemyLines);
+            legalMovesFound++;
+            if (collectSearchMetrics) recordFrontierMove(legalMovesFound, moveIndex);
 
-        // 子节点的静态截断只看父节点的 alpha（极大）或 beta（极小）。
-        // PVS 探测只收窄另一侧，通过静态截断的着法才需要构造探测窗口。
-        if (collectSearchMetrics) {
-            perfStats.alphaBetaCalls++;
-            perfStats.quiescenceCalls++;
+            // 子节点的静态截断只看父节点的 alpha（极大）或 beta（极小）。
+            // PVS 探测只收窄另一侧，通过静态截断的着法才需要构造探测窗口。
+            if (collectSearchMetrics) {
+                perfStats.alphaBetaCalls++;
+                perfStats.quiescenceCalls++;
+            }
+            value = childInCheck ? 0 : staticSearchEval(nextPlayer);
+            if (childInCheck || (maximizing ? value > alpha : value < beta)) {
+                value = legalMovesFound > 1 && beta - alpha > NULL_WINDOW
+                    ? probeFrontier(alpha, beta, nextPlayer, childInCheck, maximizing, value)
+                    : continueQuiescence(alpha, beta, nextPlayer, 0, childInCheck, !maximizing, value);
+            } else if (collectSearchMetrics && legalMovesFound > 1 && beta - alpha > NULL_WINDOW) {
+                perfStats.pvsAttempts++;
+            }
+            leafPly--;
         }
-        let value = childInCheck ? 0 : staticSearchEval(nextHash, nextPlayer);
-        if (childInCheck || (maximizing ? value > alpha : value < beta)) {
-            value = legalMovesFound > 1 && beta - alpha > NULL_WINDOW
-                ? probeFrontier(alpha, beta, nextPlayer, nextHash, childInCheck, maximizing, value)
-                : continueQuiescence(alpha, beta, nextPlayer, nextHash, 0, childInCheck, !maximizing, value);
-        } else if (collectSearchMetrics && legalMovesFound > 1 && beta - alpha > NULL_WINDOW) {
-            perfStats.pvsAttempts++;
+        occupancy[src & 15] ^= (src >>> 9) & 511;
+        occupancy[(src >>> 4) & 31] ^= src >>> 18;
+        occupancy[dst & 15] ^= (dst >>> 9) & 511;
+        occupancy[(dst >>> 4) & 31] ^= dst >>> 18;
+        searchVars[VAR_HASH] = boardHash;
+        searchVars[VAR_VERIFY] = parentVerifyHash;
+        searchVars[VAR_POSITION] = parentPosition;
+        if (capturedSlot >= 0) {
+            searchVars[VAR_ALIVE] = parentAlive;
+            searchVars[VAR_MATERIAL] = parentMaterial;
+            if ((capturedCode & 7) === 1) {
+                if (red) state.blackGeneralSq = toSq;
+                else state.redGeneralSq = toSq;
+            }
         }
-        leafPly--;
-        unmakeSearchMove(
-            fromSq, toSq, undoCapturedSlot,
-            moverCode, capturedCode, parentVerifyHash, parentPosition
-        );
+        if (generalMove) {
+            if (red) state.redGeneralSq = fromSq;
+            else state.blackGeneralSq = fromSq;
+        }
+        slotToSquare[moverSlot] = fromSq;
+        slotWord[moverSlot] = pieces[moverFrom + 3];
+        squareToSlot[toSq] = capturedSlot;
+        squareToSlot[fromSq] = moverSlot;
+        codes[toSq] = capturedCode;
+        codes[fromSq] = moverCode;
+        if (receivesCheck) continue;
 
         if (maximizing ? value <= bestEval : value >= bestEval) continue;
         bestEval = value;
         bestMove = move;
-        if (maximizing) alpha = Math.max(alpha, value);
-        else beta = Math.min(beta, value);
+        if (maximizing) {
+            if (value > alpha) alpha = value;
+        } else if (value < beta) beta = value;
         if (beta <= alpha) {
             if (collectSearchMetrics) recordFrontierCutoff(legalMovesFound, nextStage);
             if (capturedCode === 0) {
@@ -3348,30 +3432,31 @@ const searchFrontier = (alpha, beta, currentPlayer, searchDepth, boardHash) => {
     if (legalMovesFound === 0) return maximizing ? -100000 + plyFromRoot : 100001;
     const flag = bestEval <= originalAlpha ? TT_FLAG_UPPER
         : bestEval >= originalBeta ? TT_FLAG_LOWER : TT_FLAG_EXACT;
-    transpositionTable.store(ttKey, parentVerifyHash, 1, bestEval, flag, bestMove);
+    transpositionTable.store(ttKey, ttCheck, 1, bestEval, flag, bestMove);
     return bestEval;
 };
 
 const alphaBeta = (
-    d, alpha, beta, currentPlayer, searchDepth, boardHash, allowNull, knownInCheck, pv
+    d, alpha, beta, currentPlayer, searchDepth, allowNull, knownInCheck, pv
 ) => {
     if (collectSearchMetrics) perfStats.alphaBetaCalls++;
     if (pv) pv.lengths[d] = 0;
 
     if (d === 0) {
         return quiescence(
-            alpha, beta, currentPlayer, boardHash, 0, knownInCheck
+            alpha, beta, currentPlayer, 0, knownInCheck
         );
     }
     if (d === 1 && !knownInCheck && !pv) {
-        return searchFrontier(alpha, beta, currentPlayer, searchDepth, boardHash);
+        return searchFrontier(alpha, beta, currentPlayer, searchDepth);
     }
 
     const stagedPieceState = searchState;
-    const parentVerifyHash = stagedPieceState.evalVerificationHash;
-    // TT 只取低位索引，分析模式的主变缓存还会比较完整的 33 位键。
-    const ttKey = pv ? (boardHash | 0) * 2 + currentPlayer : (boardHash << 1) | currentPlayer;
-    const ttBase = transpositionTable.retrieve(ttKey, parentVerifyHash);
+    const boardHash = searchVars[VAR_HASH];
+    const parentVerifyHash = searchVars[VAR_VERIFY];
+    const ttKey = ((boardHash << 1) | currentPlayer) & TT_KEY_BITS;
+    const ttCheck = parentVerifyHash & TT_W0_CHECK_MASK;
+    const ttBase = transpositionTable.retrieve(ttKey, ttCheck);
     let ttMove = 0;
     if (ttBase >= 0) {
         const ttData = transpositionTable.data;
@@ -3386,7 +3471,7 @@ const alphaBeta = (
                 (ttFlag === TT_FLAG_LOWER && ttValue >= beta) ||
                 (ttFlag === TT_FLAG_UPPER && ttValue <= alpha);
             if (cutoff && (!pv || (ttDepth === d && ttMove !== 0 && pv.read(
-                ttKey, parentVerifyHash, d, ttValue, ttFlag, ttMove
+                boardHash * 2 + currentPlayer, parentVerifyHash, d, ttValue, ttFlag, ttMove
             )))) return ttValue;
         }
     }
@@ -3442,7 +3527,7 @@ const alphaBeta = (
         recordNullTreeMove();
         const nullValue = alphaBeta(
             nullDepth, maximizing ? beta - NULL_WINDOW : alpha, maximizing ? beta : alpha + NULL_WINDOW,
-            nextPlayer, searchDepth, boardHash, false, false, null
+            nextPlayer, searchDepth, false, false, null
         );
         if (collectSearchMetrics) perfStats.nmpProbeNodes += perfStats.alphaBetaCalls - probeStartNodes;
         leafPly--;
@@ -3479,7 +3564,7 @@ const alphaBeta = (
         leafDirtySlots[leafPly] !== 0) {
         advanceLeafCheckpoint();
     }
-    const parentPosition = stagedPieceState.netPosition;
+    const parentPosition = searchVars[VAR_POSITION];
     const codes = stagedPieceState.squareCodes;
     const lmrAllowed = !knownInCheck && d >= searchLmrMinDepth;
     const childDepth = d - 1;
@@ -3519,13 +3604,14 @@ const alphaBeta = (
         if (receivesCheck) {
             if (collectSearchMetrics) perfStats.illegalMovesSkipped++;
             unmakeSearchMove(
-                fromSq, toSq, undoCapturedSlot,
-                moverCode, capturedCode, parentVerifyHash, parentPosition
+                fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
             );
+            searchVars[VAR_HASH] = boardHash;
+            searchVars[VAR_VERIFY] = parentVerifyHash;
+            searchVars[VAR_POSITION] = parentPosition;
             continue;
         }
         recordLegalTreeMove(fromSq, toSq, undoCapturedSlot, capturedCode);
-        const nextHash = boardHash ^ moveHashDelta;
         const childInCheck = moveGivesCheck(nextPlayer, fromSq, toSq, moverCode, GENERAL_REL_LINE);
         legalMovesFound++;
         if (collectSearchMetrics && legalMovesFound === 1) recordFirstLegalMove(d, moveIndex);
@@ -3562,7 +3648,7 @@ const alphaBeta = (
             if (collectSearchMetrics && !canLmr) perfStats.pvsAttempts++;
             value = alphaBeta(
                 reducedDepth, nullAlpha, nullBeta, nextPlayer,
-                searchDepth, nextHash, true, childInCheck, null
+                searchDepth, true, childInCheck, null
             );
             let improves = maximizing ? value > alpha : value < beta;
             if (canLmr && improves) {
@@ -3571,7 +3657,7 @@ const alphaBeta = (
                     if (collectSearchMetrics) perfStats.pvsAttempts++;
                     value = alphaBeta(
                         childDepth, nullAlpha, nullBeta, nextPlayer,
-                        searchDepth, nextHash, true, childInCheck, null
+                        searchDepth, true, childInCheck, null
                     );
                     improves = maximizing ? value > alpha : value < beta;
                 }
@@ -3584,22 +3670,25 @@ const alphaBeta = (
         if (fullSearch) {
             value = alphaBeta(
                 childDepth, alpha, beta, nextPlayer,
-                searchDepth, nextHash, true, childInCheck, pv
+                searchDepth, true, childInCheck, pv
             );
         }
         leafPly--;
         unmakeSearchMove(
-            fromSq, toSq, undoCapturedSlot,
-            moverCode, capturedCode, parentVerifyHash, parentPosition
+            fromSq, toSq, undoCapturedSlot, moverCode, capturedCode
         );
+        searchVars[VAR_HASH] = boardHash;
+        searchVars[VAR_VERIFY] = parentVerifyHash;
+        searchVars[VAR_POSITION] = parentPosition;
 
         // 已搜过的最佳值已用于收紧窗口，未改进的子节点不必再更新边界。
         if (maximizing ? value <= bestEval : value >= bestEval) continue;
         bestEval = value;
         bestMove = move;
         if (pv) pv.prepend(d, move);
-        if (maximizing) alpha = Math.max(alpha, value);
-        else beta = Math.min(beta, value);
+        if (maximizing) {
+            if (value > alpha) alpha = value;
+        } else if (value < beta) beta = value;
 
         if (beta <= alpha) {
             if (collectSearchMetrics) {
@@ -3624,23 +3713,23 @@ const alphaBeta = (
     if (bestEval <= originalAlpha) flag = TT_FLAG_UPPER;
     else if (bestEval >= originalBeta) flag = TT_FLAG_LOWER;
     else flag = TT_FLAG_EXACT;
-    transpositionTable.store(ttKey, parentVerifyHash, d, bestEval, flag, bestMove);
-    if (pv) pv.store(ttKey, parentVerifyHash, d, bestEval, flag);
+    transpositionTable.store(ttKey, ttCheck, d, bestEval, flag, bestMove);
+    if (pv) pv.store(boardHash * 2 + currentPlayer, parentVerifyHash, d, bestEval, flag);
     return bestEval;
 };
 
 
 const scratchRootCheckInfo = createCheckInfo();
 
-const searchPlayRootMove = (scores, index, depth, alpha, side, hash, inCheck) => {
+const searchPlayRootMove = (scores, index, depth, alpha, side, inCheck) => {
   const remaining = depth - 1;
   if (index === 0 || alpha === -SEARCH_INF) {
-    scores[index] = alphaBeta(remaining, -SEARCH_INF, SEARCH_INF, side, depth, hash, true, inCheck, null);
+    scores[index] = alphaBeta(remaining, -SEARCH_INF, SEARCH_INF, side, depth, true, inCheck, null);
     return Math.max(alpha, scores[index]);
   }
-  const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, true, inCheck, null);
+  const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, true, inCheck, null);
   if (probe > alpha) {
-    const score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, true, inCheck, null);
+    const score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, true, inCheck, null);
     scores[index] = score;
     return Math.max(alpha, score);
   }
@@ -3651,29 +3740,29 @@ const searchPlayRootMove = (scores, index, depth, alpha, side, hash, inCheck) =>
 
 const createAnalysisRootMoveSearcher = (sequences, exactRootLimit) => {
   let pv;
-  return (scores, index, depth, alpha, side, hash, inCheck, move) => {
+  return (scores, index, depth, alpha, side, inCheck, move) => {
     pv ??= new AnalysisPv(depth);
     const remaining = depth - 1;
     let score;
     if (index === 0 || alpha === -SEARCH_INF) {
-      score = alphaBeta(remaining, -SEARCH_INF, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+      score = alphaBeta(remaining, -SEARCH_INF, SEARCH_INF, side, depth, false, inCheck, pv);
       scores[index] = score;
     } else if (exactRootLimit > 0 && index >= exactRootLimit) {
-      score = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, false, inCheck, pv);
+      score = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, false, inCheck, pv);
       if (score > alpha) {
-        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, false, inCheck, pv);
         scores[index] = score;
       } else if (scores[index] > alpha) {
         scores[index] = alpha - 1;
       }
     } else {
-      const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, hash, true, inCheck, null);
+      const probe = alphaBeta(remaining, alpha, alpha + NULL_WINDOW, side, depth, true, inCheck, null);
       score = probe;
       if (probe <= alpha) {
-        score = alphaBeta(remaining, -SEARCH_INF, alpha + NULL_WINDOW, side, depth, hash, false, inCheck, pv);
+        score = alphaBeta(remaining, -SEARCH_INF, alpha + NULL_WINDOW, side, depth, false, inCheck, pv);
       }
       if (score > alpha) {
-        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, hash, false, inCheck, pv);
+        score = alphaBeta(remaining, alpha, SEARCH_INF, side, depth, false, inCheck, pv);
       }
       scores[index] = score;
     }
@@ -3896,10 +3985,11 @@ const searchBestMove = (
 
   const nextSide = side ^ 1;
   // 根局面哈希只算一次；增量模式整棵搜索树由此派生
-  const parentVerifyHash = rootPieceState.evalVerificationHash;
-  const parentPosition = rootPieceState.netPosition;
-  const rootHash = zobristHasher.hashFromSquareCodes(rootPieceState.squareCodes);
-  const rootTTKey = (rootHash | 0) * 2 + side;
+  const parentVerifyHash = searchVars[VAR_VERIFY];
+  const parentPosition = searchVars[VAR_POSITION];
+  const boardHash = zobristHasher.hashFromSquareCodes(rootPieceState.squareCodes) | 0;
+  searchVars[VAR_HASH] = boardHash;
+  const rootTTKey = boardHash * 2 + side;
   const ttData = transpositionTable.data;
 
   let completedDepth = 0;
@@ -3933,20 +4023,21 @@ const searchBestMove = (
         moverCode, capturedCode
       );
       recordLegalTreeMove(rootFromSq, rootToSq, undoCapturedSlot, capturedCode);
-      const childHash = rootHash ^ moveHashDelta;
       const childInCheck = moveGivesCheck(
         nextSide, rootFromSq, rootToSq, moverCode, GENERAL_REL_LINE
       );
 
       rootAlpha = searchRootMove(
-        rootScores, i, currentDepth, rootAlpha, nextSide, childHash, childInCheck, encodedRootMove
+        rootScores, i, currentDepth, rootAlpha, nextSide, childInCheck, encodedRootMove
       );
 
       leafPly--;
       unmakeSearchMove(
-        rootFromSq, rootToSq,
-        undoCapturedSlot, moverCode, capturedCode, parentVerifyHash, parentPosition
+          rootFromSq, rootToSq, undoCapturedSlot, moverCode, capturedCode
       );
+      searchVars[VAR_HASH] = boardHash;
+      searchVars[VAR_VERIFY] = parentVerifyHash;
+      searchVars[VAR_POSITION] = parentPosition;
     }
 
     sortRootMovesByScore();
@@ -4026,6 +4117,10 @@ export {
   SEARCH_POSITION_VALUES,
   SIDE_BLACK,
   SIDE_RED,
+  VAR_GENERALS,
+  VAR_NULL_MATERIAL,
+  VAR_RED_SLOTS,
+  VAR_SLIDERS,
   THREAT_OWN_WORST_WEIGHT,
   THREAT_WEIGHT,
   activePieceStateFor,
