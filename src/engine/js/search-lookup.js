@@ -473,15 +473,19 @@ export const LEAF_PIECE_SQUARE = (() => {
 const RAY_STRIDE = 1 << ROWS;
 const RAY_DIRECTION_MASK = 3 * RAY_STRIDE;
 const blockerPairs = new Uint16Array(4 * RAY_STRIDE);
+// 安静着阶段需要三个阻挡，额外保存第三个偏移，避免从第二个阻挡重新查线。
+const thirdBlockers = new Uint8Array(4 * RAY_STRIDE);
 const rayDescriptors = new Int32Array(REL_SQUARES * 16);
 for (let dir = 0; dir < 4; dir++) {
     const file = dir >= 2, high = !(dir & 1);
     const length = file ? ROWS : COLS, step = file ? COLS : 1;
     const start = dir * RAY_STRIDE;
+    thirdBlockers[start] = REL_SQUARES;
     blockerPairs[start] = REL_SQUARES | (REL_SQUARES << 8);
     for (let mask = 1; mask < 1 << length; mask++) {
         const pos = 31 - Math.clz32(high ? mask & -mask : mask);
         const rest = mask ^ (1 << pos);
+        thirdBlockers[start + mask] = blockerPairs[start + rest] >>> 8;
         blockerPairs[start + mask] = pos * step | ((blockerPairs[start + rest] & 255) << 8);
     }
     for (let sq = 0; sq < REL_SQUARES; sq++) {
@@ -509,3 +513,9 @@ export const rayBlockers = (occupancy, fromSq, lines) => {
 export const rayDescriptor = (fromSq, line) => rayDescriptors[(fromSq << 4) | line];
 export const blockersOnRay = (ray, occ) =>
     blockerPairs[(ray >>> 12) & (occ | RAY_DIRECTION_MASK)] + ((ray >>> 5) & 127) * 0x101;
+
+export const rayThreeBlockers = (occupancy, fromSq, lines) => {
+    const ray = rayDescriptors[(fromSq << 4) | lines];
+    const index = (ray >>> 12) & (occupancy[ray & 31] | RAY_DIRECTION_MASK);
+    return (blockerPairs[index] | (thirdBlockers[index] << 16)) + ((ray >>> 5) & 127) * 0x10101;
+};

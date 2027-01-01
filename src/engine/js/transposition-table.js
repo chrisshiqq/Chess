@@ -7,18 +7,17 @@ export const TT_SMALL_SIZE = 1 << 21; // 2097152
 export const TT_FLAG_EXACT = 0;
 export const TT_FLAG_LOWER = 1;
 export const TT_FLAG_UPPER = 2;
-// word0: check:0-15 | gen:16-23 | flag:24-25 | check bit 16:26 | depth:27-31
+// word0: check:0-16 | gen:17-24 | flag:25-26 | depth:27-31
 // word1: value18:0-17 | move:18-31
 // 下标取 key（主 Zobrist 哈希 + 行棋方）的低位；槽内的 17 位校验取自另一个独立的哈希。
 // 两者不重叠：2^22 的表合计 39 位，不同局面撞进同一槽且通过校验的概率是 2^-17。
-const TT_W0_CHECK_MASK = 0x0400FFFF;
-const ttCheckBits = (check) => (check & 0xFFFF) | ((check << 10) & 0x04000000);
+const TT_W0_CHECK_MASK = 0x1FFFF;
 // 每槽另存一个字节的标签，取自校验哈希，零表示空槽。多数查询落空，标签不符即可判定，
 // 不必去访问大得多、几乎总在缓存之外的主表。标签相符时仍以主表的完整校验为准。
 const ttTag = (check) => (check & 0x7F) | 0x80;
-const TT_W0_GEN_SHIFT = 16;
-const TT_W0_GEN_CLEAR = ~0x00FF0000;
-export const TT_W0_FLAG_SHIFT = 24;
+const TT_W0_GEN_SHIFT = 17;
+const TT_W0_GEN_CLEAR = ~(0xFF << TT_W0_GEN_SHIFT);
+export const TT_W0_FLAG_SHIFT = 25;
 export const TT_W0_DEPTH_SHIFT = 27;
 const TT_W1_VALUE_MASK = 0x3FFFF;
 export const TT_W1_MOVE_SHIFT = 18;
@@ -38,6 +37,7 @@ export class TranspositionTable {
         this.mask = n - 1;
         this.generation = 1;
         this.firstGeneration = 1;
+        this.minGeneration = 1;
         this.retainedGenerations = 0;
         this.reuseScope = null;
         this.lastSearchPly = null;
@@ -73,6 +73,7 @@ export class TranspositionTable {
         this.mask = n - 1;
         this.generation = 1;
         this.firstGeneration = 1;
+        this.minGeneration = 1;
         this.retainedGenerations = 0;
         this.reuseScope = null;
         this.lastSearchPly = null;
@@ -96,17 +97,23 @@ export class TranspositionTable {
     }
 
     store(key, check, depth, value, flag, bestMove) {
-        const checkBits = ttCheckBits(check);
+        const checkBits = check & TT_W0_CHECK_MASK;
         const tag = ttTag(check);
         const index = key & this.mask;
         const base = index << 1;
-        // 空槽不必读主表。
-        const word0 = this.tags[index] === 0 ? 0 : this.data[base];
         const gen = this.generation;
+        // 遇到空槽直接写入，跳过原条目读取和代次检查。
+        if (this.tags[index] === 0) {
+            this._writeSlot(base, tag, checkBits, gen, flag, depth, value, bestMove);
+            if (collectSearchMetrics) {
+                this.occupiedApprox++;
+                this.stats.stores++;
+            }
+            return;
+        }
+        const word0 = this.data[base];
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
-        const live = this.retainedGenerations === 0
-            ? slotGen === gen
-            : slotGen !== 0 && ((gen - slotGen) >>> 0) <= this.retainedGenerations;
+        const live = slotGen >= this.minGeneration;
         const flagCode = flag;
 
         if (live && (word0 & TT_W0_CHECK_MASK) === checkBits) {
@@ -160,17 +167,13 @@ export class TranspositionTable {
         const base = index << 1;
         const word0 = this.data[base];
         const slotGen = (word0 >>> TT_W0_GEN_SHIFT) & TT_GEN_MASK8;
-        const age = this.retainedGenerations === 0
-            ? (slotGen === this.generation ? 0 : 0xffffffff)
-            : (slotGen === 0 ? 0xffffffff : ((this.generation - slotGen) >>> 0));
-        if (age > this.retainedGenerations ||
-            (word0 & TT_W0_CHECK_MASK) !== ttCheckBits(check)) {
+        if (slotGen < this.minGeneration || ((word0 ^ check) & TT_W0_CHECK_MASK) !== 0) {
             if (collectSearchMetrics) this.stats.misses++;
             return -1;
         }
         if (collectSearchMetrics) {
             this.stats.hits++;
-            if (age > 0) this.stats.historicalHits++;
+            if (slotGen !== this.generation) this.stats.historicalHits++;
         }
         const flagCode = (word0 >>> TT_W0_FLAG_SHIFT) & 3;
         if (searchProfile) {
@@ -190,19 +193,19 @@ export class TranspositionTable {
         this.generation = (this.generation + 1) & TT_GEN_MASK8;
         if (this.generation === 0) {
             this.generation = 1;
-            this.data.fill(0);
-            this.tags.fill(0);
-            this.occupiedApprox = 0;
         }
         // Even a large maxAge must not reach across a reset or change of scope.
-        if (!canRetain || this.generation === 1) this.firstGeneration = this.generation;
-        this.retainedGenerations = Math.min(this.generation - this.firstGeneration, Math.max(1, maxAge | 0));
-        this.reuseScope = reuseScope;
-        this.lastSearchPly = searchPly;
-        if (!canRetain) {
+        if (!canRetain || this.generation === 1) {
+            this.firstGeneration = this.generation;
             this.occupiedApprox = 0;
+            // 标签清空后，旧主表内容在覆盖前不可见。
             this.tags.fill(0);
         }
+        this.retainedGenerations = Math.min(this.generation - this.firstGeneration, Math.max(1, maxAge | 0));
+        // 代次回绕时标签已清空，非空槽的代次不可能大于当前代。
+        this.minGeneration = this.generation - this.retainedGenerations;
+        this.reuseScope = reuseScope;
+        this.lastSearchPly = searchPly;
         if (collectSearchMetrics) {
             this.stats.clears++;
             if (this.retainedGenerations > 0) {

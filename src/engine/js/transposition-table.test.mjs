@@ -47,3 +47,21 @@ test('entries are kept for the next move of the same game and dropped otherwise'
     table.beginSearch(true, 1, 'other', 4);
     assert.equal(moveAt(table, 5, 0x22), null);
 });
+
+test('the highest check bit survives generation updates and wraparound drops stale slots', () => {
+    const table = new TranspositionTable(1024);
+    table.beginSearch(true, 1, 'game', 0);
+    table.store(5, 0x10011, 4, 12, TT_FLAG_EXACT, 77);
+    assert.equal(moveAt(table, 5, 0x11), null);
+    table.beginSearch(true, 1, 'game', 2);
+    table.store(5, 0x10011, 1, 15, TT_FLAG_LOWER, 78);
+    table.beginSearch(true, 1, 'game', 4);
+    assert.equal(moveAt(table, 5, 0x10011), 77);
+    assert.equal(moveAt(table, 5, 0x11), null);
+    // Storing at generation 1 after wrap must ignore stale data of a deeper entry.
+    for (let i = 3; i <= 254; i++) table.beginSearch(true, 255, 'game', i * 2);
+    assert.equal(table.generation, 1);
+    assert.equal(moveAt(table, 5, 0x10011), null);
+    table.store(5, 0x11, 1, 15, TT_FLAG_LOWER, 79);
+    assert.equal(moveAt(table, 5, 0x11), 79);
+});

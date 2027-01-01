@@ -4,7 +4,7 @@ import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
 import {
     GENERAL_FILE_HIGH, GENERAL_FILE_LOW, GENERAL_RANK_HIGH, GENERAL_RANK_LOW, GENERAL_REL_LINE,
     GENERAL_REL_DIRECT, GENERAL_REL_HORSE_LEG, HORSE_LEG_INDEX_SHIFT, HORSE_DEST,
-    SEARCH_GENERAL_REL, SEARCH_HORSE_LEG_BY_SOURCE, SEARCH_HORSES_BY_LEG, rayBlockers
+    SEARCH_GENERAL_REL, SEARCH_HORSE_LEG_BY_SOURCE, SEARCH_HORSES_BY_LEG, rayBlockers, rayThreeBlockers
 } from './search-lookup.js';
 
 test('ray lookup matches a direct scan for every origin, occupancy and direction mask', () => {
@@ -21,12 +21,13 @@ test('ray lookup matches a direct scan for every origin, occupancy and direction
             const base = sq - origin * stride;
             for (let bits = 0; bits < 1 << length; bits++) {
                 occupancy[index] = bits;
-                let first = REL_SQUARES, second = REL_SQUARES;
+                let first = REL_SQUARES, second = REL_SQUARES, third = REL_SQUARES;
                 for (let pos = origin + step; pos >= 0 && pos < length; pos += step) {
                     if (!(bits & (1 << pos))) continue;
                     if (first === REL_SQUARES) first = pos * stride;
+                    else if (second === REL_SQUARES) second = pos * stride;
                     else {
-                        second = pos * stride;
+                        third = pos * stride;
                         break;
                     }
                 }
@@ -35,6 +36,9 @@ test('ray lookup matches a direct scan for every origin, occupancy and direction
                     const pair = rayBlockers(occupancy, sq, lines);
                     assert.equal(pair & 255, base + first);
                     assert.equal(pair >>> 8, base + second);
+                    const triple = rayThreeBlockers(occupancy, sq, lines);
+                    assert.equal(triple & 0xffff, pair);
+                    assert.equal(triple >>> 16, base + third);
                 }
             }
         }
