@@ -37,7 +37,7 @@ function randomLine(random, limit) {
         const safety = red.safety - black.safety;
         const score = red.material - black.material + red.position - black.position +
             red.mobility - black.mobility + threat + safety;
-        scores.push({ threat, safety, score, mobility: [red.mobility, black.mobility] });
+        scores.push({ threat, safety, score, mobility: red.mobility - black.mobility });
     }
     return { moves, scores };
 }

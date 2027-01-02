@@ -11,8 +11,18 @@ function watches(code, from, blockers) {
     const squareCodes = new Uint8Array(91);
     squareCodes[from] = code;
     for (const sq of blockers) squareCodes[sq] = 7;
-    addLeafWatches(1, { squareCodes, slotCodes: [code], slotToSquare: [from] }, 1);
+    addLeafWatches(1, { squareCodes, ...occupancyOf(squareCodes), slotCodes: [code], slotToSquare: [from] }, 1);
     return frameWatches.slice(90, 180);
+}
+
+function occupancyOf(squareCodes) {
+    const rowOccupancy = new Uint16Array(10), colOccupancy = new Uint16Array(9);
+    for (let sq = 0; sq < 90; sq++) {
+        if (!squareCodes[sq]) continue;
+        rowOccupancy[Math.floor(sq / 9)] |= 1 << (sq % 9);
+        colOccupancy[sq % 9] |= 1 << Math.floor(sq / 9);
+    }
+    return { rowOccupancy, colOccupancy };
 }
 
 test('blocked horses and elephants watch the blocker until their destinations open', () => {
@@ -127,4 +137,34 @@ test('black recapture preserves the search tree and delta pruning after a cannon
     assert.equal(perf.legalMovesSearched, 12315);
     assert.equal(perf.quiescenceDeltaLayers, 177);
     assert.equal(perf.quiescenceDeltaPruned, 440);
+});
+
+test('slider watches match a step-by-step walk, including the cannon palace range', () => {
+    let seed = 7;
+    const random = limit => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 8) % limit;
+    };
+    for (let round = 0; round < 20000; round++) {
+        const code = [2, 6, 10, 14][round & 3], from = random(90), cannon = (code & 7) === 6;
+        const blockers = Array.from({ length: random(33) }, () => random(90)).filter(sq => sq !== from);
+        const occupied = new Set(blockers);
+        const expected = new Int32Array(90);
+        expected[from] = 1;
+        for (const [dr, dc] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            let crossed = 0;
+            let r = Math.floor(from / 9) + dr, c = from % 9 + dc;
+            for (; r >= 0 && r < 10 && c >= 0 && c < 9; r += dr, c += dc) {
+                // 炮越过第二个阻挡后，只登记对方九宫及其之前的格。
+                if (crossed === 2) {
+                    const top = code < 8 ? 7 : 0, line = dr ? c : r;
+                    if (dr ? line < 3 || line > 5 : line < top || line > top + 2) break;
+                    if (dr ? (dr > 0 ? r > top + 2 : r < top) : (dc > 0 ? c > 5 : c < 3)) break;
+                }
+                expected[r * 9 + c] = 1;
+                if (occupied.has(r * 9 + c) && ++crossed === (cannon ? 3 : 1)) break;
+            }
+        }
+        assert.deepEqual(watches(code, from, blockers), expected, 'round ' + round);
+    }
 });

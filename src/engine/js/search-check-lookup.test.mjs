@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { movedHorseOrSoldierChecksKing } from './search.js';
+import {
+    SIDE_BLACK, SIDE_RED, collectCheckersFromState, generateCheckEvasions, getValidMovesFromSq,
+    movedHorseOrSoldierChecksKing, runWithPieceState
+} from './search.js';
 import { SEARCH_TYPE } from './piece-code.js';
 import { COLS, REL_SQUARES, ROWS, SQ_COL, SQ_ROW } from './board.js';
 import {
@@ -99,4 +102,45 @@ test('direct horse and soldier checks match forward moves on both sides of the r
             }
         }
     }
+});
+
+test('check evasions keep every legal reply in scan order, for single and multiple checks', () => {
+    let seed = 2024;
+    const random = limit => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 8) % limit;
+    };
+    const moves = new Int32Array(1000);
+    const seen = { single: 0, multiple: 0, replies: 0 };
+    for (let round = 0; round < 6000; round++) {
+        const board = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+        for (let n = 4 + random(24); n > 0; n--) {
+            board[random(ROWS)][random(COLS)] = 2 + random(6) + 8 * random(2);
+        }
+        board[random(3)][3 + random(3)] = SEARCH_TYPE.general;
+        board[7 + random(3)][3 + random(3)] = SEARCH_TYPE.general + 8;
+        runWithPieceState(board, () => {
+            for (const side of [SIDE_RED, SIDE_BLACK]) {
+                const info = collectCheckersFromState(side, { count: 0, sq: [], kind: [], leg: [] });
+                if (!info.count) continue;
+                // 逐子走完再判断是否仍被将，与应将生成互不相干。
+                const legal = [];
+                for (let i = 0; i < ROWS; i++) {
+                    const r = side === SIDE_RED ? i : ROWS - 1 - i;
+                    for (let c = 0; c < COLS; c++) {
+                        if (!board[r][c] || board[r][c] >>> 3 !== side) continue;
+                        const from = r * COLS + c;
+                        for (const to of getValidMovesFromSq(from, true, info)) legal.push((from << 7) | to);
+                    }
+                }
+                const generated = [...moves.subarray(0, generateCheckEvasions(moves, side, info))];
+                assert.equal(new Set(generated).size, generated.length);
+                const allowed = new Set(legal);
+                assert.deepEqual(generated.filter(move => allowed.has(move)), legal, 'round ' + round);
+                seen[info.count === 1 ? 'single' : 'multiple']++;
+                seen.replies += legal.length;
+            }
+        });
+    }
+    assert.ok(seen.single > 500 && seen.multiple > 100 && seen.replies > 2000, JSON.stringify(seen));
 });

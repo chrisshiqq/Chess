@@ -4,7 +4,7 @@ import { createSearchEngine } from '../core/search-engine.js';
 import { createInitialSearchBoard, SEARCH_TYPE } from './piece-code.js';
 import {
     VAR_GENERALS, VAR_NULL_MATERIAL, VAR_RED_SLOTS, VAR_SLIDERS,
-    activePieceStateFor, getValidMovesFromSq, runWithPieceState
+    activePieceStateFor, getValidMovesFromSq, historyTable, runWithPieceState, sortQuiets
 } from './search.js';
 
 test('piece type masks include slot 31 and reset when loading a different root', () => {
@@ -193,4 +193,34 @@ test('mutual cannon checks stop at the repeated position inside a non-best root 
     assert.notEqual(result.bestMove, horseMove);
     assert.equal(line.score, -440);
     assert.equal(engine.snapshotPerfStats().legalMovesSearched, 40);
+});
+
+test('quiet sorting network matches a stable sort for every count, ties and oversized scores', () => {
+    let seed = 99;
+    const random = limit => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 8) % limit;
+    };
+    const saved = historyTable.slice();
+    try {
+        for (let count = 0; count <= 90; count++) {
+            // 分数依次为：大量同分和零分、普通分、超出合成键范围、溢出成负数。
+            for (const score of [() => random(4), () => random(1 << 20), () => random(1 << 30), () => random(9) - 4]) {
+                const quiets = Int32Array.from({ length: count }, (_, i) => (i << 7) | random(90));
+                for (const move of quiets) historyTable[move] = score();
+                // 前缀里的着法已经试过，其中一条也出现在本批里。
+                const start = random(4);
+                const moves = new Int32Array(start + count);
+                for (let i = 0; i < start; i++) moves[i] = (i << 7) | 100;
+                if (start && count) moves[start - 1] = quiets[random(count)];
+                const tried = [...moves.subarray(0, start)];
+                const expected = [...quiets].filter(move => !tried.includes(move))
+                    .sort((a, b) => historyTable[b] - historyTable[a]);
+                const end = sortQuiets(moves, start, quiets, count);
+                assert.deepEqual([...moves.subarray(0, end)], [...tried, ...expected], count + ' moves');
+            }
+        }
+    } finally {
+        historyTable.set(saved);
+    }
 });
