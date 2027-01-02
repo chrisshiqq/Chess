@@ -195,6 +195,27 @@ test('mutual cannon checks stop at the repeated position inside a non-best root 
     assert.equal(engine.snapshotPerfStats().legalMovesSearched, 40);
 });
 
+test('zero history moves remain stable after removing the staged prefix', () => {
+    const quiets = Uint16Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+    const saved = historyTable.slice(0, 9);
+    try {
+        const moves = new Uint16Array(8);
+        moves.set([4, 3, 8]);
+        for (const [scores, expected] of [
+            [[0, 0, 0, 0, 0], [1, 2, 5, 6, 7]],
+            [[0, 2, 0, 2, 1], [2, 6, 7, 1, 5]],
+            [[0, -2, 0, 2, -1], [6, 1, 5, 7, 2]]
+        ]) {
+            const [a, b, c, d, e] = scores;
+            historyTable.set([a, b, 0, 2, c, d, e, 0], 1);
+            assert.equal(sortQuiets(moves, 3, quiets, quiets.length), 8);
+            assert.deepEqual([...moves], [4, 3, 8, ...expected]);
+        }
+    } finally {
+        historyTable.set(saved);
+    }
+});
+
 test('quiet sorting network matches a stable sort for every count, ties and oversized scores', () => {
     let seed = 99;
     const random = limit => {

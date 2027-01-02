@@ -2,14 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { COLS, REL_SQUARES, ROWS } from './board.js';
 import {
-    ADVISOR_DEST, ELEPHANT_DEST, FILE_LINES, GENERAL_DEST, HORSE_DEST,
+    ADVISOR_DEST, ELEPHANT_DEST, FILE_LINES, FILE_ROOK_CONTROL, GENERAL_DEST, HORSE_DEST,
     HORSE_NO_DEST, LEAF_HORSE_PAIRS, SEARCH_ATTACK_TARGET, SEARCH_HORSE_DEST_DATA, SEARCH_HORSE_DEST_OFF,
-    LEAF_DEST, LEAF_FILE_PALACE, LEAF_OFF, LEAF_RANK_PALACE, LEAF_PIECE_SQUARE, RANK_LINES, SOLDIER_DEST
+    LEAF_DEST, LEAF_FILE_PALACE, LEAF_OFF, LEAF_RANK_PALACE, LEAF_PIECE_SQUARE, RANK_LINES, RANK_ROOK_CONTROL, SOLDIER_DEST
 } from './search-lookup.js';
 
 test('leaf lines preserve both targets, mobility and control for every occupancy', () => {
-    for (const [lines, length, step] of [[RANK_LINES, COLS, 1], [FILE_LINES, ROWS, COLS]]) {
+    for (const [lines, rookControl, length, step] of [
+        [RANK_LINES, RANK_ROOK_CONTROL, COLS, 1],
+        [FILE_LINES, FILE_ROOK_CONTROL, ROWS, COLS]
+    ]) {
         const count = 1 << length;
+        assert.equal(lines.length, length * count * 2);
+        assert.equal(rookControl.length, length * count);
         for (let key = 0; key < lines.length; key++) {
             const cannon = key >= length * count;
             const from = Math.floor(key / count) % length;
@@ -32,6 +37,7 @@ test('leaf lines preserve both targets, mobility and control for every occupancy
             }
             assert.equal((word >>> 14) & 15, mobility);
             assert.equal(word >>> 18, control);
+            if (!cannon) assert.equal(rookControl[key], control);
         }
     }
 });

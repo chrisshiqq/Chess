@@ -248,136 +248,50 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
     SEARCH_HORSE_CHECKER_DATA = new Uint16Array(horseCheckerWords);
 })();
 
-// Ranks use 9-bit occupancy and files use 10-bit occupancy. Each lookup returns
-// the first/second blocker in both directions, empty mobility before the first
-// blocker, and empty control squares before/between blockers for rook/cannon.
-const createOrthogonalLineLookup = (length) => {
-    const occupancyCount = 1 << length;
-    const entryCount = length * occupancyCount;
-    const firstLow = new Uint8Array(entryCount);
-    const firstHigh = new Uint8Array(entryCount);
-    const secondLow = new Uint8Array(entryCount);
-    const secondHigh = new Uint8Array(entryCount);
-    const thirdLow = new Uint8Array(entryCount);
-    const thirdHigh = new Uint8Array(entryCount);
-    const mobility = new Uint8Array(entryCount);
-    const rookControl = new Uint16Array(entryCount);
-    const cannonControl = new Uint16Array(entryCount);
-    firstLow.fill(255);
-    firstHigh.fill(255);
-    secondLow.fill(255);
-    secondHigh.fill(255);
-    thirdLow.fill(255);
-    thirdHigh.fill(255);
-
+// 行有 9 位占用，列有 10 位。车、炮合用一张表，前半存车，后半存炮。
+// 每条线的双向偏移各占 7 位，无目标时指向棋盘外的哨兵。第 14 位起存机动数，18 位起存控制位图。
+// 构建时直接写出两种棋子的查表字。车的空格掩码另供走法生成使用。
+function createOrthogonalLineLookup(length, step) {
+    const count = 1 << length;
+    const size = length * count;
+    const lines = new Int32Array(2 * size);
+    const rookControl = new Uint16Array(size);
     for (let from = 0; from < length; from++) {
-        const base = from * occupancyCount;
-        for (let occupancy = 0; occupancy < occupancyCount; occupancy++) {
-            const key = base + occupancy;
-            let first = -1;
-            let second = -1;
-            for (let pos = from - 1; pos >= 0; pos--) {
-                if (occupancy & (1 << pos)) {
-                    if (first < 0) {
-                        first = pos;
-                        firstLow[key] = pos;
-                    } else if (second < 0) {
-                        second = pos;
-                        secondLow[key] = pos;
+        for (let occupied = 0; occupied < count; occupied++) {
+            const key = from * count + occupied;
+            let rook = 0, cannon = 0, empty = 0;
+            let rookMask = 0, cannonMask = 0;
+            for (const dir of [1, -1]) {
+                let first = REL_SQUARES, second = REL_SQUARES;
+                for (let pos = from + dir; pos >= 0 && pos < length; pos += dir) {
+                    const bit = 1 << pos;
+                    if (occupied & bit) {
+                        if (first === REL_SQUARES) first = pos * step;
+                        else if (second === REL_SQUARES) second = pos * step;
+                        else break;
+                    } else if (first === REL_SQUARES) {
+                        rookMask |= bit;
+                        empty++;
                     } else {
-                        thirdLow[key] = pos;
-                        break;
+                        cannonMask |= bit;
                     }
-                } else if (first < 0) {
-                    mobility[key]++;
-                    rookControl[key] |= 1 << pos;
-                } else {
-                    cannonControl[key] |= 1 << pos;
                 }
+                const shift = dir > 0 ? 0 : 7;
+                rook |= first << shift;
+                cannon |= second << shift;
             }
-
-            first = -1;
-            second = -1;
-            for (let pos = from + 1; pos < length; pos++) {
-                if (occupancy & (1 << pos)) {
-                    if (first < 0) {
-                        first = pos;
-                        firstHigh[key] = pos;
-                    } else if (second < 0) {
-                        second = pos;
-                        secondHigh[key] = pos;
-                    } else {
-                        thirdHigh[key] = pos;
-                        break;
-                    }
-                } else if (first < 0) {
-                    mobility[key]++;
-                    rookControl[key] |= 1 << pos;
-                } else {
-                    cannonControl[key] |= 1 << pos;
-                }
-            }
+            rookControl[key] = rookMask;
+            lines[key] = rook | (empty << 14) | (rookMask << 18);
+            lines[size + key] = cannon | (empty << 14) | (cannonMask << 18);
         }
     }
-
-    return {
-        occupancyCount,
-        firstLow,
-        firstHigh,
-        secondLow,
-        secondHigh,
-        thirdLow,
-        thirdHigh,
-        mobility,
-        rookControl,
-        cannonControl
-    };
-};
-
-const SEARCH_RANK_LOOKUP = createOrthogonalLineLookup(COLS);
-const SEARCH_FILE_LOOKUP = createOrthogonalLineLookup(ROWS);
-export const RANK_OCC_COUNT = SEARCH_RANK_LOOKUP.occupancyCount;
-export const FILE_OCC_COUNT = SEARCH_FILE_LOOKUP.occupancyCount;
-export const RANK_MOBILITY = SEARCH_RANK_LOOKUP.mobility;
-export const RANK_FIRST_HIGH = SEARCH_RANK_LOOKUP.firstHigh;
-export const RANK_FIRST_LOW = SEARCH_RANK_LOOKUP.firstLow;
-export const RANK_SECOND_HIGH = SEARCH_RANK_LOOKUP.secondHigh;
-export const RANK_SECOND_LOW = SEARCH_RANK_LOOKUP.secondLow;
-export const RANK_THIRD_HIGH = SEARCH_RANK_LOOKUP.thirdHigh;
-export const RANK_THIRD_LOW = SEARCH_RANK_LOOKUP.thirdLow;
-export const RANK_ROOK_CONTROL = SEARCH_RANK_LOOKUP.rookControl;
-export const RANK_CANNON_CONTROL = SEARCH_RANK_LOOKUP.cannonControl;
-export const FILE_MOBILITY = SEARCH_FILE_LOOKUP.mobility;
-export const FILE_FIRST_HIGH = SEARCH_FILE_LOOKUP.firstHigh;
-export const FILE_FIRST_LOW = SEARCH_FILE_LOOKUP.firstLow;
-export const FILE_SECOND_HIGH = SEARCH_FILE_LOOKUP.secondHigh;
-export const FILE_SECOND_LOW = SEARCH_FILE_LOOKUP.secondLow;
-export const FILE_THIRD_HIGH = SEARCH_FILE_LOOKUP.thirdHigh;
-export const FILE_THIRD_LOW = SEARCH_FILE_LOOKUP.thirdLow;
-export const FILE_ROOK_CONTROL = SEARCH_FILE_LOOKUP.rookControl;
-export const FILE_CANNON_CONTROL = SEARCH_FILE_LOOKUP.cannonControl;
-
-// 增量叶评估同表查车（前半）和炮（后半）。两个 7 位目标是相对行首/列首的格偏移，
-// 没有目标时指向 squareToSlot 的哨兵区。第 14 位起存 4 位机动数，18 位起存控制位图。
-function packLeafLines(lookup, step) {
-    const size = lookup.mobility.length;
-    const words = new Int32Array(size * 2);
-    for (let cannon = 0; cannon <= 1; cannon++) {
-        const high = cannon ? lookup.secondHigh : lookup.firstHigh;
-        const low = cannon ? lookup.secondLow : lookup.firstLow;
-        const control = cannon ? lookup.cannonControl : lookup.rookControl;
-        for (let key = 0; key < size; key++) {
-            const hi = high[key] === 255 ? REL_SQUARES : high[key] * step;
-            const lo = low[key] === 255 ? REL_SQUARES : low[key] * step;
-            words[cannon * size + key] = hi | (lo << 7) |
-                (lookup.mobility[key] << 14) | (control[key] << 18);
-        }
-    }
-    return words;
+    return { lines, rookControl };
 }
 
-export const RANK_LINES = packLeafLines(SEARCH_RANK_LOOKUP, 1);
-export const FILE_LINES = packLeafLines(SEARCH_FILE_LOOKUP, COLS);
+export const RANK_OCC_COUNT = 1 << COLS;
+export const FILE_OCC_COUNT = 1 << ROWS;
+export const { lines: RANK_LINES, rookControl: RANK_ROOK_CONTROL } = createOrthogonalLineLookup(COLS, 1);
+export const { lines: FILE_LINES, rookControl: FILE_ROOK_CONTROL } = createOrthogonalLineLookup(ROWS, COLS);
 
 // 将连续的三位控制位映射到对方九宫的 sq & 31 位图。
 // 横线只需平移，竖线需隔 9 位展开。宫外的行/列对应零。

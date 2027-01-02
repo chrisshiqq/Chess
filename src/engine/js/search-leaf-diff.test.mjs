@@ -62,6 +62,26 @@ test('incremental leaf paths agree with full relations and independent board sco
     }
 });
 
+test('attacks on both palaces keep overlapping square bits separate across a checkpoint', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[1][4] = 1;
+    board[8][4] = 9;
+    board[4][4] = 7;
+    board[0][0] = board[2][0] = 10;
+    board[7][8] = 2;
+    // Red controls squares 66..68. Black controls 3..5 and 21..23.
+    // The low five bits overlap on both sides, but only Black covers a second escape.
+    const moves = [null, { from: 18, to: 27 }, null];
+    for (const interval of [0, 1, 2]) {
+        const path = inspectLeafPathForTest(board, moves, interval);
+        for (const [i, { incremental, full }] of path.entries()) {
+            assert.deepEqual(incremental, full);
+            assert.deepEqual(incremental.palace, [7 << 2, (7 << 3) | (i === 0 ? 7 << 21 : 0)]);
+            assert.equal(incremental.safety, i === 0 ? -50 : 0);
+        }
+    }
+});
+
 test('capture transfers, null moves and overflow preserve the empty fallback frame', () => {
     const moves = [{ from: 19, to: 82 }, { from: 81, to: 82 }, ...Array(65).fill(null)];
     for (const interval of [0, 1, 2]) {
