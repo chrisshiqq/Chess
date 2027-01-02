@@ -7,14 +7,32 @@ const moveAt = (table, key, check) => {
     return base < 0 ? null : table.data[base + 1] >>> TT_W1_MOVE_SHIFT;
 };
 
-test('entries that share a tag are still told apart by the full check', () => {
+test('an occupied slot only answers to its full check', () => {
     const table = new TranspositionTable(1024);
-    // 低 7 位相同、其余校验位不同，标签一致。
     table.store(5, 0x0101, 3, 10, TT_FLAG_EXACT, 77);
     assert.equal(moveAt(table, 5, 0x0101), 77);
     assert.equal(moveAt(table, 5, 0x0201), null);
     assert.equal(moveAt(table, 5, 0x0102), null);
     assert.equal(moveAt(table, 6, 0x0101), null);
+});
+
+test('occupancy is tracked per slot across bitmap word boundaries', () => {
+    const table = new TranspositionTable(1024);
+    const keys = [0, 1, 30, 31, 32, 33, 63, 64, 991, 992, 1022, 1023];
+    for (const [i, key] of keys.entries()) {
+        for (const later of keys.slice(i)) assert.equal(moveAt(table, later, 0x77), null);
+        table.store(key, 0x77, 2, 5, TT_FLAG_EXACT, 100 + i);
+        for (let j = 0; j <= i; j++) assert.equal(moveAt(table, keys[j], 0x77), 100 + j);
+    }
+    for (let key = 0; key < 1024; key++) {
+        if (!keys.includes(key)) assert.equal(moveAt(table, key, 0x77), null);
+    }
+    table.clear();
+    for (const key of keys) assert.equal(moveAt(table, key, 0x77), null);
+    // 清空后旧条目不可见，较浅的新结果也能写入。
+    table.store(31, 0x88, 1, 5, TT_FLAG_LOWER, 7);
+    assert.equal(moveAt(table, 31, 0x88), 7);
+    assert.equal(moveAt(table, 31, 0x77), null);
 });
 
 test('a zero check is stored and found like any other', () => {

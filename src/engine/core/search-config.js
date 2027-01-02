@@ -1,5 +1,5 @@
-// 构建产物不带统计代码。这些分支即使从不执行也占用字节码，会推迟 JSC 的优化编译并妨碍内联，d12 慢约 3%～4%。
-// 直接运行源码（测试、scripts/bench-search.mjs）和开发服务器仍可开启统计。
+// 构建产物和开发服务器都不带统计代码。这些分支即使从不执行也占用字节码，会推迟 JSC 的优化编译并妨碍内联，d12 慢约 3%～4%。
+// 直接运行源码（测试、scripts/bench-search.mjs）仍可开启统计。
 const DIAGNOSTICS = typeof __SEARCH_DIAGNOSTICS__ === 'undefined' || __SEARCH_DIAGNOSTICS__;
 
 export let searchProfile = false;
