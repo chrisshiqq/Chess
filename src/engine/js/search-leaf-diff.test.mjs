@@ -81,6 +81,27 @@ test('pin candidates follow a moving general and newly exposed rook lines', () =
     }
 });
 
+test('short pieces update both palace masks when a horse leg opens and closes', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[1][4] = 1;
+    board[8][4] = 9;
+    board[5][3] = 3;
+    board[6][3] = 11;
+    board[6][5] = 7;
+    board[3][4] = 15;
+    // The black horse unblocks the red horse's leg at 57, but occupies the pawn's target at 68.
+    const moves = [null, { from: 57, to: 68 }, null, { from: 68, to: 57 }];
+    for (const interval of [0, 1, 2, 3]) {
+        const path = inspectLeafPathForTest(board, moves, interval);
+        for (const [i, { incremental, full }] of path.entries()) {
+            const open = i === 1 || i === 2;
+            assert.deepEqual(incremental, full);
+            assert.deepEqual(incremental.palace, [1 << ((open ? 67 : 68) & 31), 1 << 22]);
+            assert.equal(incremental.safety, open ? 0 : -50);
+        }
+    }
+});
+
 test('attacks on both palaces keep overlapping square bits separate across a checkpoint', () => {
     const board = Array.from({ length: 10 }, () => Array(9).fill(0));
     board[1][4] = 1;

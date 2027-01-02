@@ -21,30 +21,44 @@ export const framePalaceSources = new Int32Array(FRAME_COUNT);
 // 车炮在一条线上依赖的格：车看到第一个阻挡为止，炮看到第二个。炮在第二个阻挡之后
 // 只关心对方九宫的空格，最多看至第三个阻挡。下标为 (类别 * 线长 + 位置) * 占位数 + 占位。
 // 类别：0 车，1 炮，2 起为穿过对方九宫的炮，goals 依次给出九宫在这条线上的首尾。
-const packWatchLines = (length, goals) => {
+const packWatchLines = (length, stride, goals) => {
     const count = 1 << length;
-    const masks = new Uint16Array((2 + goals.length) * length * count);
+    const spans = new Uint16Array((2 + goals.length) * length * count);
     for (let kind = 0; kind < 2 + goals.length; kind++) {
         for (let from = 0; from < length; from++) {
             for (let occ = 0; occ < count; occ++) {
-                let mask = 0;
+                let first = from, stop = from + 1;
                 for (const step of [-1, 1]) {
                     const goalEnd = kind < 2 ? -1 : goals[kind - 2][step < 0 ? 0 : 1];
                     let blockers = 0;
                     for (let pos = from + step; pos >= 0 && pos < length; pos += step) {
                         if (blockers === 2 && (kind < 2 || (goalEnd - pos) * step < 0)) break;
-                        mask |= 1 << pos;
+                        if (step < 0) first = pos;
+                        else stop = pos + 1;
                         if (occ & (1 << pos) && (++blockers === 3 || kind === 0)) break;
                     }
                 }
-                masks[(kind * length + from) * count + occ] = mask;
+                // 包含起点后，整段依赖格必连续。低字节是首格偏移，高字节是末格后一格的偏移。
+                spans[(kind * length + from) * count + occ] = first * stride | ((stop * stride) << 8);
             }
         }
     }
-    return masks;
+    return spans;
 };
-const RANK_WATCH = packWatchLines(COLS, [[3, 5]]);
-const FILE_WATCH = packWatchLines(ROWS, [[7, 9], [0, 2]]);
+const RANK_WATCH = packWatchLines(COLS, 1, [[3, 5]]);
+const FILE_WATCH = packWatchLines(ROWS, COLS, [[7, 9], [0, 2]]);
+
+// 行、列查表起点只依赖兵种、颜色和起点。棋子码右移两位后依次为红车、红炮、黑车、黑炮。
+const WATCH_BASE = new Uint16Array(4 * REL_SQUARES);
+for (let kind = 0; kind < 4; kind++) {
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const row = SQ_ROW[sq], col = SQ_COL[sq];
+        const cannon = kind & 1, red = kind < 2;
+        const rank = cannon && (red ? row >= 7 : row <= 2) ? 2 : cannon;
+        const file = cannon && col >= 3 && col <= 5 ? (red ? 2 : 3) : cannon;
+        WATCH_BASE[kind * REL_SQUARES + sq] = (rank * COLS + col) | ((file * ROWS + row) << 8);
+    }
+}
 
 // watches[sq] 记录该格从空到占用或从占用到空时可能受影响的子。
 // 调用方先清除 sources 的旧依赖，吃子落点另按检查点的原始攻守关系处理。
@@ -58,21 +72,19 @@ export function addLeafWatches(frame, state, sources) {
         const sq = state.slotToSquare[slot];
         const code = state.slotCodes[slot];
         const type = code & 7;
-        frameWatches[base + sq] |= bit;
         if (type === 2 || type === 6) {
             const row = SQ_ROW[sq], col = SQ_COL[sq];
-            let rankKind = 0, fileKind = 0;
-            if (type === 6) {
-                rankKind = (code < 8 ? row >= 7 : row <= 2) ? 2 : 1;
-                fileKind = col >= 3 && col <= 5 ? (code < 8 ? 2 : 3) : 1;
-            }
-            const rank = RANK_WATCH[((rankKind * COLS + col) << COLS) + state.rowOccupancy[row]];
-            const file = FILE_WATCH[((fileKind * ROWS + row) << ROWS) + state.colOccupancy[col]];
-            // 次数固定，没有难以预测的跳转。
+            const line = WATCH_BASE[(code >>> 2) * REL_SQUARES + sq];
+            const rank = RANK_WATCH[((line & 255) << COLS) + state.rowOccupancy[row]];
+            const file = FILE_WATCH[((line >>> 8) << ROWS) + state.colOccupancy[col]];
+            // 起点在两段中均会登记，无需单独写入。
             const rowBase = base + row * COLS, colBase = base + col;
-            for (let i = 0; i < COLS; i++) frameWatches[rowBase + i] |= bit & (0 - ((rank >>> i) & 1));
-            for (let i = 0; i < ROWS; i++) frameWatches[colBase + i * COLS] |= bit & (0 - ((file >>> i) & 1));
-        } else if (type === 3) {
+            for (let i = rowBase + (rank & 255), stop = rowBase + (rank >>> 8); i < stop; i++) frameWatches[i] |= bit;
+            for (let i = colBase + (file & 255), stop = colBase + (file >>> 8); i < stop; i += COLS) frameWatches[i] |= bit;
+            continue;
+        }
+        frameWatches[base + sq] |= bit;
+        if (type === 3) {
             // 一条腿只登记一次，腿被挡时两个落点都不需要监听。
             for (let i = SEARCH_HORSE_DEST_OFF[sq], end = SEARCH_HORSE_DEST_OFF[sq + 1]; i < end; i++) {
                 const pair = SEARCH_HORSE_DEST_DATA[i];

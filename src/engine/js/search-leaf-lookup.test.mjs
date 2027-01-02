@@ -3,7 +3,7 @@ import test from 'node:test';
 import { COLS, REL_SQUARES, ROWS } from './board.js';
 import {
     ADVISOR_DEST, ELEPHANT_DEST, FILE_LINES, FILE_ROOK_CONTROL, GENERAL_DEST, HORSE_DEST,
-    HORSE_NO_DEST, LEAF_HORSE_PAIRS, SEARCH_ATTACK_TARGET, SEARCH_HORSE_DEST_DATA, SEARCH_HORSE_DEST_OFF,
+    HORSE_NO_DEST, SEARCH_HORSE_DEST_DATA, SEARCH_HORSE_DEST_OFF,
     LEAF_DEST, LEAF_FILE_PALACE, LEAF_OFF, LEAF_RANK_PALACE, LEAF_PIECE_SQUARE, RANK_LINES, RANK_ROOK_CONTROL, SOLDIER_DEST
 } from './search-lookup.js';
 
@@ -33,10 +33,14 @@ test('leaf lines preserve both targets, mobility and control for every occupancy
                         if (!cannon || blockers > 0) control |= 1 << pos;
                     }
                 }
-                assert.equal((word >>> (direction > 0 ? 0 : 7)) & 127, target);
+                const positive = word < 0 ? REL_SQUARES : word & 127;
+                assert.equal(direction > 0 ? positive : (word >>> 7) & 127, target);
             }
             assert.equal((word >>> 14) & 15, mobility);
-            assert.equal(word >>> 18, control);
+            assert.equal((word >>> 18) & 1023, control);
+            const first = word < 0 ? REL_SQUARES : word & 127, second = (word >>> 7) & 127;
+            assert.equal(word & 127, first === REL_SQUARES ? second : first);
+            assert.equal((word >>> 28) & 1, Number(first < REL_SQUARES && second < REL_SQUARES));
             if (!cannon) assert.equal(rookControl[key], control);
         }
     }
@@ -53,7 +57,7 @@ test('leaf palace masks reserve distinct bits for red and black on each rank and
                         expected |= 1 << ((row * COLS + col) & 31);
                     }
                 }
-                assert.equal(Math.imul(bits, LEAF_RANK_PALACE[side * ROWS + row]), expected << (side * 2));
+                assert.equal(Math.imul(bits, LEAF_RANK_PALACE[(side << 8) | row]), expected << (side * 2));
             }
             for (let col = 0; col < COLS; col++) {
                 let expected = 0;
@@ -62,7 +66,7 @@ test('leaf palace masks reserve distinct bits for red and black on each rank and
                         expected |= 1 << ((row * COLS + col) & 31);
                     }
                 }
-                assert.equal(LEAF_FILE_PALACE[(side * COLS + col) * 8 + bits], expected << (side * 2));
+                assert.equal(LEAF_FILE_PALACE[(side * 16 + col) * 8 + bits], expected << (side * 2));
             }
         }
     }
@@ -87,21 +91,27 @@ test('leaf short moves preserve the leg, destination and enemy palace for both c
     }
 });
 
-test('leaf horse pairs preserve legs and both palace flags, including single destinations', () => {
+test('leaf horse words preserve destinations, legs and the possibility of attacking the enemy palace', () => {
     for (const code of [3, 11]) {
         for (let sq = 0; sq < REL_SQUARES; sq++) {
             const word = LEAF_PIECE_SQUARE[code * REL_SQUARES + sq];
-            assert.equal(word & 32767, SEARCH_HORSE_DEST_OFF[sq]);
+            assert.equal(word & 16383, SEARCH_HORSE_DEST_OFF[sq]);
+            const palace = HORSE_DEST[sq].some(({ r, c }) => c >= 3 && c <= 5 && (code < 8 ? r >= 7 : r <= 2));
+            assert.equal((word >>> 14) & 1, Number(palace));
             assert.equal((word >>> 15) & 1, code >>> 3);
             assert.equal(word >>> 16, SEARCH_HORSE_DEST_OFF[sq + 1]);
         }
     }
-    for (const [i, pair] of SEARCH_HORSE_DEST_DATA.entries()) {
-        const word = LEAF_HORSE_PAIRS[i];
-        assert.equal(word & 0x1fffff, pair);
-        assert.equal((word >>> 21) & 3, SEARCH_ATTACK_TARGET[(pair >>> 7) & 127]);
-        const second = pair >>> 14;
-        assert.equal(word >>> 23, second === HORSE_NO_DEST ? 0 : SEARCH_ATTACK_TARGET[second]);
+    for (let sq = 0; sq < REL_SQUARES; sq++) {
+        const moves = [];
+        for (let i = SEARCH_HORSE_DEST_OFF[sq]; i < SEARCH_HORSE_DEST_OFF[sq + 1]; i++) {
+            const pair = SEARCH_HORSE_DEST_DATA[i];
+            const leg = pair & 127;
+            moves.push([leg, (pair >>> 7) & 127]);
+            if ((pair >>> 14) !== HORSE_NO_DEST) moves.push([leg, pair >>> 14]);
+        }
+        const expected = HORSE_DEST[sq].map(({ r, c, br, bc }) => [br * COLS + bc, r * COLS + c]);
+        assert.deepEqual(moves, expected);
     }
 });
 

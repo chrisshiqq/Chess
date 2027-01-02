@@ -249,8 +249,16 @@ export const SEARCH_ATTACK_TARGET = new Uint8Array(REL_SQUARES);
 })();
 
 // 行有 9 位占用，列有 10 位。车、炮合用一张表，前半存车，后半存炮。
-// 每条线的双向偏移各占 7 位，无目标时指向棋盘外的哨兵。第 14 位起存机动数，18 位起存控制位图。
+// 两个偏移各占 7 位，均无目标时指向棋盘外的哨兵。第 14..17 位存机动数，18..27 位存控制位图。
 // 构建时直接写出两种棋子的查表字。车的空格掩码另供走法生成使用。
+// 第 28 位表示双向均有目标。正向无目标时设符号位，并将反向偏移复制到低七位。
+// 叶评估总能直接读取第一个可用目标。走法生成通过符号位恢复原来的方向。
+function packLeafLine(line) {
+    const first = line & 127, second = (line >>> 7) & 127;
+    if (first === REL_SQUARES) return (line & ~127) | second | 0x80000000;
+    return line | ((second !== REL_SQUARES) << 28);
+}
+
 function createOrthogonalLineLookup(length, step) {
     const count = 1 << length;
     const size = length * count;
@@ -281,8 +289,8 @@ function createOrthogonalLineLookup(length, step) {
                 cannon |= second << shift;
             }
             rookControl[key] = rookMask;
-            lines[key] = rook | (empty << 14) | (rookMask << 18);
-            lines[size + key] = cannon | (empty << 14) | (cannonMask << 18);
+            lines[key] = packLeafLine(rook | (empty << 14) | (rookMask << 18));
+            lines[size + key] = packLeafLine(cannon | (empty << 14) | (cannonMask << 18));
         }
     }
     return { lines, rookControl };
@@ -295,14 +303,15 @@ export const { lines: FILE_LINES, rookControl: FILE_ROOK_CONTROL } = createOrtho
 
 // 将连续的三位控制位映射到两方共用的九宫位图。黑方左移两位，错开红方控制位。
 // 横线只需平移，竖线需隔 9 位展开。宫外的行/列对应零。
-export const LEAF_RANK_PALACE = new Int32Array(2 * ROWS);
-export const LEAF_FILE_PALACE = new Int32Array(2 * COLS * 8);
+// 直接以车炮查表字中的行、列和第 8 位颜色索引。行表留出中间四位，列表的低三位存控制位。
+export const LEAF_RANK_PALACE = new Int32Array(256 + ROWS);
+export const LEAF_FILE_PALACE = new Int32Array((16 + COLS) * 8);
 for (let side = 0; side < 2; side++) {
     for (let offset = 0; offset < 3; offset++) {
         const row = (side === 0 ? 7 : 0) + offset;
-        LEAF_RANK_PALACE[side * ROWS + row] = 1 << (((row * COLS + 3) & 31) + side * 2);
+        LEAF_RANK_PALACE[(side << 8) | row] = 1 << (((row * COLS + 3) & 31) + side * 2);
         for (let col = 3; col <= 5; col++) {
-            const base = (side * COLS + col) * 8;
+            const base = (side * 16 + col) * 8;
             for (let bits = 1; bits < 8; bits++) {
                 if (bits & (1 << offset)) LEAF_FILE_PALACE[base + bits] |= 1 << (((row * COLS + col) & 31) + side * 2);
             }
@@ -334,22 +343,18 @@ export const LEAF_DEST = (() => {
     return Uint16Array.from(data);
 })();
 
-// 低 21 位保留马腿及两个落点。第 21、23 位起各放一组红黑九宫标志。
-export const LEAF_HORSE_PAIRS = SEARCH_HORSE_DEST_DATA.map(pair => {
-    const d0 = (pair >>> 7) & 127;
-    const d1 = pair >>> 14;
-    const flags1 = d1 === HORSE_NO_DEST ? 0 : SEARCH_ATTACK_TARGET[d1];
-    return pair | (SEARCH_ATTACK_TARGET[d0] << 21) | (flags1 << 23);
-});
-
 // 用棋子码和起点索引叶评估数据。车炮各用 16 位存行、列查表基址，低 8 位另存行列号，第 8 位为颜色。
-// 马和象分别存 LEAF_HORSE_PAIRS 和 LEAF_DEST 的首尾下标，第 15 位为颜色。象不能过河，不会控制对方九宫。
+// 马和象分别存 SEARCH_HORSE_DEST_DATA 和 LEAF_DEST 的首尾下标，第 15 位为颜色。马的第 14 位标记能否到达对方九宫。
 // 将、士、兵最多四个落点，每字节存格号加一（零表示结束）和九宫标志。
 export const LEAF_PIECE_SQUARE = (() => {
     const words = new Int32Array(16 * REL_SQUARES);
     for (const code of [3, 11]) {
         for (let sq = 0; sq < REL_SQUARES; sq++) {
-            words[code * REL_SQUARES + sq] = SEARCH_HORSE_DEST_OFF[sq] | ((code >>> 3) << 15) | (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
+            const key = code * REL_SQUARES + sq;
+            let palace = 0;
+            for (let i = LEAF_OFF[key]; i < LEAF_OFF[key + 1]; i++) palace |= LEAF_DEST[i] & 0x4000;
+            words[key] = SEARCH_HORSE_DEST_OFF[sq] | palace | ((code >>> 3) << 15) |
+                (SEARCH_HORSE_DEST_OFF[sq + 1] << 16);
         }
     }
     for (const code of [2, 6, 10, 14]) {
