@@ -216,7 +216,25 @@ test('zero history moves remain stable after removing the staged prefix', () => 
     }
 });
 
-test('quiet sorting network matches a stable sort for every count, ties and oversized scores', () => {
+test('quiet ordering resets full buckets and overflow fallback between calls', () => {
+    const quiets = Uint16Array.from({ length: 64 }, (_, i) => i + 1);
+    const moves = new Uint16Array(64);
+    const saved = historyTable.slice(1, 65);
+    try {
+        // 同一桶填满 64 条，最后一条溢出后再测同分，确认没有沿用上一轮的内容。
+        for (const last of [65599, 0x1ffffff, 0x2000000, -1, 65536, 0x7fffffff, 0]) {
+            for (const move of quiets) historyTable[move] = 65536 + (move & 31);
+            historyTable[64] = last;
+            const expected = [...quiets].sort((a, b) => historyTable[b] - historyTable[a]);
+            assert.equal(sortQuiets(moves, 0, quiets, quiets.length), quiets.length);
+            assert.deepEqual([...moves], expected);
+        }
+    } finally {
+        historyTable.set(saved, 1);
+    }
+});
+
+test('quiet ordering matches a stable sort for every count, ties and oversized scores', () => {
     let seed = 99;
     const random = limit => {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;

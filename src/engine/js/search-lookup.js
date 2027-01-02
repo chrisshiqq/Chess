@@ -293,18 +293,18 @@ export const FILE_OCC_COUNT = 1 << ROWS;
 export const { lines: RANK_LINES, rookControl: RANK_ROOK_CONTROL } = createOrthogonalLineLookup(COLS, 1);
 export const { lines: FILE_LINES, rookControl: FILE_ROOK_CONTROL } = createOrthogonalLineLookup(ROWS, COLS);
 
-// 将连续的三位控制位映射到对方九宫的 sq & 31 位图。
+// 将连续的三位控制位映射到两方共用的九宫位图。黑方左移两位，错开红方控制位。
 // 横线只需平移，竖线需隔 9 位展开。宫外的行/列对应零。
 export const LEAF_RANK_PALACE = new Int32Array(2 * ROWS);
 export const LEAF_FILE_PALACE = new Int32Array(2 * COLS * 8);
 for (let side = 0; side < 2; side++) {
     for (let offset = 0; offset < 3; offset++) {
         const row = (side === 0 ? 7 : 0) + offset;
-        LEAF_RANK_PALACE[side * ROWS + row] = 1 << ((row * COLS + 3) & 31);
+        LEAF_RANK_PALACE[side * ROWS + row] = 1 << (((row * COLS + 3) & 31) + side * 2);
         for (let col = 3; col <= 5; col++) {
             const base = (side * COLS + col) * 8;
             for (let bits = 1; bits < 8; bits++) {
-                if (bits & (1 << offset)) LEAF_FILE_PALACE[base + bits] |= 1 << ((row * COLS + col) & 31);
+                if (bits & (1 << offset)) LEAF_FILE_PALACE[base + bits] |= 1 << (((row * COLS + col) & 31) + side * 2);
             }
         }
     }

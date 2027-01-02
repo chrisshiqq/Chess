@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    SIDE_BLACK, SIDE_RED, collectCheckersFromState, generateCheckEvasions, getValidMovesFromSq,
+    SIDE_BLACK, SIDE_RED, activePieceStateFor, collectCheckersFromState, generateCheckEvasions,
+    generateEvasionCaptures, generateEvasionQuiets, getValidMovesFromSq, historyTable,
     movedHorseOrSoldierChecksKing, runWithPieceState
 } from './search.js';
 import { SEARCH_TYPE } from './piece-code.js';
@@ -137,6 +138,20 @@ test('check evasions keep every legal reply in scan order, for single and multip
                 assert.equal(new Set(generated).size, generated.length);
                 const allowed = new Set(legal);
                 assert.deepEqual(generated.filter(move => allowed.has(move)), legal, 'round ' + round);
+                // 静搜先吃子后安静着，按分数稳定排序。包括试走后会被判非法的候选。
+                const { squareCodes, materialValues } = activePieceStateFor(board);
+                const score = move => {
+                    const victim = squareCodes[move & 127];
+                    const mover = squareCodes[move >>> 7];
+                    if (!victim) return historyTable[move];
+                    const bonus = materialValues[victim & 7] * 16 - materialValues[mover & 7];
+                    return 0x200000000 + ((historyTable[move] + bonus) | 0);
+                };
+                const captures = [...moves.subarray(0, generateEvasionCaptures(moves, side, info))];
+                const quiets = [...moves.subarray(0, generateEvasionQuiets(moves, side, info))];
+                assert.ok(captures.every(move => squareCodes[move & 127]));
+                assert.ok(quiets.every(move => !squareCodes[move & 127]));
+                assert.deepEqual([...captures, ...quiets], generated.sort((a, b) => score(b) - score(a)));
                 seen[info.count === 1 ? 'single' : 'multiple']++;
                 seen.replies += legal.length;
             }

@@ -62,6 +62,25 @@ test('incremental leaf paths agree with full relations and independent board sco
     }
 });
 
+test('pin candidates follow a moving general and newly exposed rook lines', () => {
+    const board = Array.from({ length: 10 }, () => Array(9).fill(0));
+    board[0][3] = 1;
+    board[9][5] = 9;
+    board[3][4] = 2;
+    board[3][5] = 7;
+    board[6][5] = 10;
+    board[7][4] = 10;
+    // The red rook can protect the pawn until the general enters its file.
+    // The black rook then steps off the pinning file and returns.
+    const moves = [null, { from: 3, to: 4 }, null, { from: 67, to: 66 }, null, { from: 66, to: 67 }, null];
+    for (const interval of [0, 1, 2, 3]) {
+        const path = inspectLeafPathForTest(board, moves, interval);
+        for (const { incremental, full } of path) assert.deepEqual(incremental, full);
+        assert.notEqual(path[0].full.threat, path[2].full.threat);
+        assert.equal(path[2].full.threat, path[6].full.threat);
+    }
+});
+
 test('attacks on both palaces keep overlapping square bits separate across a checkpoint', () => {
     const board = Array.from({ length: 10 }, () => Array(9).fill(0));
     board[1][4] = 1;

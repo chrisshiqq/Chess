@@ -12,9 +12,10 @@ export const frameWatches = new Int32Array(FRAME_COUNT * REL_SQUARES);
 // 以下三张按 帧号 * 32 + 槽 索引。同一目标的攻守来源按颜色互斥，合并后再区分。
 export const frameSources = new Int32Array(FRAME_COUNT * 32);
 export const framePalace = new Int32Array(FRAME_COUNT * 32);
-export const frameMobility = new Uint8Array(FRAME_COUNT * 32);
+export const frameMobility = new Int8Array(FRAME_COUNT * 32);
 export const frameAttackedTargets = new Int32Array(FRAME_COUNT);
 export const frameCaptureSources = new Int32Array(FRAME_COUNT);
+export const framePinCandidates = new Int32Array(FRAME_COUNT);
 export const framePalaceSources = new Int32Array(FRAME_COUNT);
 
 // 车炮在一条线上依赖的格：车看到第一个阻挡为止，炮看到第二个。炮在第二个阻挡之后

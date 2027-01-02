@@ -42,7 +42,7 @@ test('leaf lines preserve both targets, mobility and control for every occupancy
     }
 });
 
-test('leaf palace masks use board-square bits, including the rank crossing bit 31', () => {
+test('leaf palace masks reserve distinct bits for red and black on each rank and file', () => {
     for (let side = 0; side < 2; side++) {
         const first = side ? 0 : 7;
         for (let bits = 0; bits < 8; bits++) {
@@ -53,7 +53,7 @@ test('leaf palace masks use board-square bits, including the rank crossing bit 3
                         expected |= 1 << ((row * COLS + col) & 31);
                     }
                 }
-                assert.equal(Math.imul(bits, LEAF_RANK_PALACE[side * ROWS + row]), expected);
+                assert.equal(Math.imul(bits, LEAF_RANK_PALACE[side * ROWS + row]), expected << (side * 2));
             }
             for (let col = 0; col < COLS; col++) {
                 let expected = 0;
@@ -62,7 +62,7 @@ test('leaf palace masks use board-square bits, including the rank crossing bit 3
                         expected |= 1 << ((row * COLS + col) & 31);
                     }
                 }
-                assert.equal(LEAF_FILE_PALACE[(side * COLS + col) * 8 + bits], expected);
+                assert.equal(LEAF_FILE_PALACE[(side * COLS + col) * 8 + bits], expected << (side * 2));
             }
         }
     }
