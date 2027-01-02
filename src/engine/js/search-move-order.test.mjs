@@ -224,3 +224,27 @@ test('quiet sorting network matches a stable sort for every count, ties and over
         historyTable.set(saved);
     }
 });
+
+// 参考值取自“先走子再查表”的版本。走子前就定分的着法必须计入节点数，且不改变任何结果。
+test('settling moves from the tables before making them keeps the search tree', () => {
+    const play = [
+        ['00451e400/200000000/003000000/00007000a/700000000/000000f00/f00000003/0000b0000/000000000/0a0d9dcb0',
+            'red', [7987, -1284, 67988, 82255, 60709, 12965]],
+        ['034515032/200000000/000040000/707070007/000000700/0000f000f/f0f000f00/000000ee0/000000000/0acd9dc6a',
+            'black', [10497, 211, 81099, 100762, 77196, 14276]],
+        ['004010000/000050000/000000000/007000e07/af0070000/00f000000/0000f000f/00000020c/000b000a0/000d9d0b0',
+            'red', [8865, -2460, 35939, 44807, 33250, 6467]]
+    ];
+    for (const [rows, turn, expected] of play) {
+        const board = rows.split('/').map(row => Array.from(row, code => parseInt(code, 16)));
+        const engine = createSearchEngine();
+        const result = engine.play({
+            board, turn, depth: 8, openingBookEnabled: false, metrics: true, ttReuseScope: null
+        });
+        const perf = engine.snapshotPerfStats();
+        assert.deepEqual([
+            result.bestMove, result.bestMoveScore, perf.alphaBetaCalls,
+            perf.legalMovesSearched, perf.quiescenceCalls, perf.tt.stores
+        ], expected);
+    }
+});

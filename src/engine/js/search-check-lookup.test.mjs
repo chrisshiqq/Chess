@@ -144,3 +144,50 @@ test('check evasions keep every legal reply in scan order, for single and multip
     }
     assert.ok(seen.single > 500 && seen.multiple > 100 && seen.replies > 2000, JSON.stringify(seen));
 });
+
+test('checkers found through the touched lines match a full scan after any legal move', () => {
+    let seed = 77;
+    const random = limit => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 8) % limit;
+    };
+    const seen = [0, 0, 0];
+    for (let round = 0; round < 6000; round++) {
+        const board = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+        for (let n = 4 + random(20); n > 0; n--) {
+            board[random(ROWS)][random(COLS)] = 2 + random(6) + 8 * random(2);
+        }
+        board[random(3)][3 + random(3)] = SEARCH_TYPE.general;
+        board[7 + random(3)][3 + random(3)] = SEARCH_TYPE.general + 8;
+        for (const side of [SIDE_RED, SIDE_BLACK]) {
+            const enemy = side ^ 1;
+            const collect = (position, touched) => runWithPieceState(position, () => {
+                const { count, sq, kind, leg } = collectCheckersFromState(
+                    enemy, { count: 0, sq: [], kind: [], leg: [] }, touched
+                );
+                return { count, sq: sq.slice(0, count), kind: kind.slice(0, count), leg: leg.slice(0, count) };
+            });
+            // 轮到一方走棋时，对方的将不可能已经被将。
+            if (collect(board).count) continue;
+            const king = board.flat().indexOf(SEARCH_TYPE.general + 8 * enemy);
+            const moves = runWithPieceState(board, () => board.flat().flatMap((code, from) =>
+                code && code >>> 3 === side ? getValidMovesFromSq(from, false, null).map(to => [from, to]) : []));
+            for (const [from, to] of moves) {
+                if (to === king) continue;
+                const code = board[SQ_ROW[from]][SQ_COL[from]];
+                const next = board.map(row => [...row]);
+                next[SQ_ROW[to]][SQ_COL[to]] = code;
+                next[SQ_ROW[from]][SQ_COL[from]] = 0;
+                const fromRel = SEARCH_GENERAL_REL[king * REL_SQUARES + from];
+                const toRel = SEARCH_GENERAL_REL[king * REL_SQUARES + to];
+                const direct = (code & 7) === SEARCH_TYPE.horse || (code & 7) === SEARCH_TYPE.soldier;
+                const touched = (fromRel & (GENERAL_REL_LINE | GENERAL_REL_HORSE_LEG)) |
+                    (toRel & (GENERAL_REL_LINE | (direct ? GENERAL_REL_DIRECT : 0)));
+                const full = collect(next);
+                assert.deepEqual(collect(next, touched), full, 'round ' + round);
+                seen[Math.min(full.count, 2)]++;
+            }
+        }
+    }
+    assert.ok(seen[1] > 1000 && seen[2] > 50, JSON.stringify(seen));
+});
